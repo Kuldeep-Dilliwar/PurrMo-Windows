@@ -416,11 +416,11 @@ private slots:
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
-        if (outFi.size() <= 20'000) {
+        if (outFi.size() <= 150'000) {
             dumpSmallRenderDiagnostics("OUTPUT_SAMPLE_CAT", samplePath, outMp4);
         }
-        QVERIFY2(outFi.size() > 20'000,
-                 qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
+        QVERIFY2(outFi.size() > 150'000,
+                 qPrintable(QString("Expected outMp4 > 150KB, got %1 bytes (frames=%2, fps=%3)")
                                 .arg(outFi.size())
                                 .arg(res.totalOutputFrames)
                                 .arg(res.fps)));
@@ -513,11 +513,11 @@ private slots:
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
-        if (outFi.size() <= 20'000) {
+        if (outFi.size() <= 150'000) {
             dumpSmallRenderDiagnostics("OUTPUT_CPU_X264", samplePath, outMp4);
         }
-        QVERIFY2(outFi.size() > 20'000,
-                 qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
+        QVERIFY2(outFi.size() > 150'000,
+                 qPrintable(QString("Expected outMp4 > 150KB, got %1 bytes (frames=%2, fps=%3)")
                                 .arg(outFi.size())
                                 .arg(res.totalOutputFrames)
                                 .arg(res.fps)));
@@ -568,11 +568,11 @@ private slots:
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
-        if (outFi.size() <= 20'000) {
+        if (outFi.size() <= 150'000) {
             dumpSmallRenderDiagnostics("OUTPUT_CPU_X264", samplePath, outMp4);
         }
-        QVERIFY2(outFi.size() > 20'000,
-                 qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
+        QVERIFY2(outFi.size() > 150'000,
+                 qPrintable(QString("Expected outMp4 > 150KB, got %1 bytes (frames=%2, fps=%3)")
                                 .arg(outFi.size())
                                 .arg(res.totalOutputFrames)
                                 .arg(res.fps)));

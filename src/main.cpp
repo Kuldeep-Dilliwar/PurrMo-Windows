@@ -6,6 +6,7 @@
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QGuiApplication>
@@ -107,7 +108,13 @@ int main(int argc, char *argv[]) {
 
     if (smokeTest) {
         const bool webpOk = !QImage(QStringLiteral(":/images/img_purrmo_hero_cat.webp")).isNull();
-        QThreadPool::globalInstance()->waitForDone(5000);
+        // Pump events briefly so background hardware probing (which marshals GL checks onto the GUI thread) can finish cleanly.
+        QElapsedTimer drainTimer;
+        drainTimer.start();
+        while (QThreadPool::globalInstance()->activeThreadCount() > 0 && drainTimer.elapsed() < 5000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QThreadPool::globalInstance()->waitForDone(2000);
         return webpOk ? 0 : 2;
     }
 

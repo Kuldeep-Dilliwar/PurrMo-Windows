@@ -124,21 +124,31 @@ jobs:
         run: |
           $pkgDir = (Resolve-Path "dist\PurrMo-Windows-x64").Path
           $savedPath = $env:PATH
+          $savedPluginPath = $env:QT_PLUGIN_PATH
+          $savedQmlPath = $env:QML2_IMPORT_PATH
           $env:PATH = "$pkgDir;C:\Windows\System32;C:\Windows"
+          Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
           $env:QT_QPA_PLATFORM = "offscreen"
           $env:LOCALAPPDATA = "$env:RUNNER_TEMP\purrmo_smoke_local"
           $env:APPDATA = "$env:RUNNER_TEMP\purrmo_smoke_roaming"
+          $errLog = "$env:RUNNER_TEMP\purrmo_smoke_err.log"
           try {
-            $proc = Start-Process -FilePath "$pkgDir\PurrMo.exe" -ArgumentList "--smoke-test" -NoNewWindow -PassThru
+            $proc = Start-Process -FilePath "$pkgDir\PurrMo.exe" -ArgumentList "--smoke-test" -RedirectStandardError $errLog -NoNewWindow -PassThru
             if (-not $proc.WaitForExit(30000)) {
               $proc.Kill()
+              if (Test-Path $errLog) { Get-Content $errLog }
               throw "Packaged PurrMo.exe --smoke-test timed out after 30s"
             }
+            if (Test-Path $errLog) { Get-Content $errLog }
             if ($proc.ExitCode -ne 0) {
               throw "Packaged PurrMo.exe --smoke-test failed with exit code $($proc.ExitCode)"
             }
           } finally {
             $env:PATH = $savedPath
+            if ($null -ne $savedPluginPath) { $env:QT_PLUGIN_PATH = $savedPluginPath }
+            if ($null -ne $savedQmlPath) { $env:QML2_IMPORT_PATH = $savedQmlPath }
           }
 
       - name: Upload portable Windows build artifact
