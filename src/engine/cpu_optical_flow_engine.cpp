@@ -652,7 +652,41 @@ struct CpuRenderEngine::Impl {
 
 #if defined(_MSC_VER) && !defined(__clang__)
     __declspec(noinline) Rgb3 callSampleWarpedNoInline(float uOut, float vOut, float uT) const {
-        return sampleWarpedRgbAtOutputUv(uOut, vOut, uT);
+        float uSrc, vSrc;
+        mapOutputUvToSourceUv(uOut, vOut, rotNorm, uSrc, vSrc);
+        const float fxCoord = clampf(uSrc * static_cast<float>(baseW) - 0.5f, 0.0f, static_cast<float>(baseW - 1));
+        const float fyCoord = clampf(vSrc * static_cast<float>(baseH) - 0.5f, 0.0f, static_cast<float>(baseH - 1));
+        const int fx0 = static_cast<int>(fxCoord);
+        const int fy0 = static_cast<int>(fyCoord);
+        const int fx1 = std::min(fx0 + 1, baseW - 1);
+        const int fy1 = std::min(fy0 + 1, baseH - 1);
+        const float wx = fxCoord - static_cast<float>(fx0);
+        const float wy = fyCoord - static_cast<float>(fy0);
+        const size_t i00 = static_cast<size_t>(fy0 * baseW + fx0) * 2;
+        const size_t i10 = static_cast<size_t>(fy0 * baseW + fx1) * 2;
+        const size_t i01 = static_cast<size_t>(fy1 * baseW + fx0) * 2;
+        const size_t i11 = static_cast<size_t>(fy1 * baseW + fx1) * 2;
+        const float fdxTop = flowXY[i00] + wx * (flowXY[i10] - flowXY[i00]);
+        const float fdxBot = flowXY[i01] + wx * (flowXY[i11] - flowXY[i01]);
+        const float flowDx = fdxTop + wy * (fdxBot - fdxTop);
+        const float fdyTop = flowXY[i00 + 1] + wx * (flowXY[i10 + 1] - flowXY[i00 + 1]);
+        const float fdyBot = flowXY[i01 + 1] + wx * (flowXY[i11 + 1] - flowXY[i01 + 1]);
+        const float flowDy = fdyTop + wy * (fdyBot - fdyTop);
+        const float invW = 1.0f / static_cast<float>(workW);
+        const float invH = 1.0f / static_cast<float>(workH);
+        const float prevUCoord = clampf(uSrc - flowDx * uT * invW, 0.0f, 1.0f);
+        const float prevVCoord = clampf(vSrc - flowDy * uT * invH, 0.0f, 1.0f);
+        const float py = sampleBilinearU8Norm(y[prevSlot].data(), workW, workH, prevUCoord, prevVCoord);
+        const float pu = sampleBilinearU8Norm(u[prevSlot].data(), chromaW, chromaH, prevUCoord, prevVCoord);
+        const float pv = sampleBilinearU8Norm(v[prevSlot].data(), chromaW, chromaH, prevUCoord, prevVCoord);
+        const Rgb3 rgbRef = yuvToRgbBt(py, pu, pv, useBt709);
+        const Rgb3 r = sampleWarpedRgbAtOutputUv(uOut, vOut, uT);
+        qWarning("[CPU_NOINL_TRACE] uOut=%.4f vOut=%.4f uSrc=%.4f vSrc=%.4f rot=%d wh=%dx%d base=%dx%d ps=%d flow=(%.3f,%.3f) prevUV=(%.4f,%.4f) yuv=(%.3f,%.3f,%.3f) ref=(%.3f,%.3f,%.3f)->%u r=(%.3f,%.3f,%.3f)->%u",
+                 uOut, vOut, uSrc, vSrc, rotNorm, workW, workH, baseW, baseH, prevSlot,
+                 flowDx, flowDy, prevUCoord, prevVCoord, py, pu, pv,
+                 rgbRef.r, rgbRef.g, rgbRef.b, rgbToLimitedY(rgbRef, useBt709),
+                 r.r, r.g, r.b, rgbToLimitedY(r, useBt709));
+        return r;
     }
 #endif
 
