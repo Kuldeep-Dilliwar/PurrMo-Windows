@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   windows-build:
-    name: Windows x64 (MSVC + Qt 6 + FFmpeg)
-    runs-on: windows-latest
+    name: Windows x64 (MSVC 2022 + CUDA 12.6 + Qt 6 + FFmpeg)
+    runs-on: windows-2022
     defaults:
       run:
         shell: pwsh
