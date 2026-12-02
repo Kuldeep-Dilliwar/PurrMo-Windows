@@ -204,7 +204,7 @@ if(WIN32)
         _CRT_SECURE_NO_WARNINGS
     )
     if(MSVC)
-        target_compile_options(purrmo_core PUBLIC /utf-8)
+        target_compile_options(purrmo_core PUBLIC /utf-8 $<$<CONFIG:RelWithDebInfo>:/Z7>)
     endif()
 endif()
 

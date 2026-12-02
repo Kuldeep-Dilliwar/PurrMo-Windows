@@ -313,7 +313,11 @@ private slots:
 
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
-        QVERIFY(QFileInfo(outMp4).size() > 20'000);
+        QVERIFY2(QFileInfo(outMp4).size() > 20'000,
+                 qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
+                                .arg(QFileInfo(outMp4).size())
+                                .arg(res.totalOutputFrames)
+                                .arg(res.fps)));
         QVERIFY(QFileInfo::exists(res.thumbnailPath));
         QCOMPARE(res.outputWidth, 480);
         QCOMPARE(res.outputHeight, 640);
@@ -402,7 +406,11 @@ private slots:
 
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
-        QVERIFY(QFileInfo(outMp4).size() > 20'000);
+        QVERIFY2(QFileInfo(outMp4).size() > 20'000,
+                 qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
+                                .arg(QFileInfo(outMp4).size())
+                                .arg(res.totalOutputFrames)
+                                .arg(res.fps)));
         QCOMPARE(res.outputWidth, 480);
         QCOMPARE(res.outputHeight, 640);
         QCOMPARE(res.fps, 60);
@@ -448,7 +456,11 @@ private slots:
 
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
-        QVERIFY(QFileInfo(outMp4).size() > 20'000);
+        QVERIFY2(QFileInfo(outMp4).size() > 20'000,
+                 qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
+                                .arg(QFileInfo(outMp4).size())
+                                .arg(res.totalOutputFrames)
+                                .arg(res.fps)));
         QCOMPARE(res.outputWidth, 480);
         QCOMPARE(res.outputHeight, 640);
         QCOMPARE(res.fps, 60);
