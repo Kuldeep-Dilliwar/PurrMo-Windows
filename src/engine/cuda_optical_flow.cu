@@ -1,9 +1,10 @@
-#include "cuda_optical_flow.cuh"
+#include "cuda_dis_raw.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cuda_runtime.h>
+#include <utility>
 
 namespace purrmo {
 
@@ -686,16 +687,29 @@ static void freeLevelBuffers(std::vector<LevelGpuBuffers> &levels) {
     levels.clear();
 }
 
+static std::pair<int, int> computeFlowBaseDimensionsRaw(
+    int frameWidth,
+    int frameHeight,
+    const CudaFlowParams &params) {
+    const int maxDim = std::max(frameWidth, frameHeight);
+    const int targetMax = params.maxFlowDimension;
+    const float scale = (maxDim > targetMax)
+                            ? static_cast<float>(targetMax) / static_cast<float>(maxDim)
+                            : 1.0f;
+    const int baseW = std::max(24, static_cast<int>(std::lround(frameWidth * scale)) & ~1);
+    const int baseH = std::max(24, static_cast<int>(std::lround(frameHeight * scale)) & ~1);
+    return {baseW, baseH};
+}
+
 static bool allocateLevelBuffers(
-    int baseW, int baseH, SmoothnessPreset preset,
+    int baseW, int baseH, const CudaFlowParams &params,
     std::vector<LevelGpuBuffers> &outLevels) {
-    const auto info = smoothnessInfo(preset);
-    const int patchRadius = info.patchRadius;
+    const int patchRadius = params.patchRadius;
     const int stride = std::max(2, patchRadius);
 
     int w = baseW;
     int h = baseH;
-    for (int lvl = 0; lvl < info.pyramidLevels; ++lvl) {
+    for (int lvl = 0; lvl < params.pyramidLevels; ++lvl) {
         if (lvl > 0) {
             w /= 2;
             h /= 2;
@@ -746,11 +760,10 @@ static bool runDisPyramidGpu(
     float2 *d_flowXY,
     int frameWidth,
     int frameHeight,
-    SmoothnessPreset preset,
+    const CudaFlowParams &params,
     cudaStream_t stream) {
     if (levels.empty()) return false;
-    const auto info = smoothnessInfo(preset);
-    const int patchRadius = info.patchRadius;
+    const int patchRadius = params.patchRadius;
     const int stride = std::max(2, patchRadius);
     const int numLevels = static_cast<int>(levels.size());
     const dim3 block2D = coalescedBlock2D();
@@ -790,7 +803,7 @@ static bool runDisPyramidGpu(
             const float maxLocalDelta = std::max(6.0f, static_cast<float>(std::min(buf.width, buf.height)) * 0.18f);
             const dim3 patchGrid = gridFor2D(buf.patchGridW, buf.patchGridH);
             solvePatchesDisKernel<<<patchGrid, block2D, 0, stream>>>(
-                buf.width, buf.height, patchRadius, stride, info.iterationsPerLevel,
+                buf.width, buf.height, patchRadius, stride, params.iterationsPerLevel,
                 buf.patchGridW, buf.patchGridH,
                 buf.d_prev, buf.d_curr, buf.d_ix, buf.d_iy,
                 buf.d_flowU, buf.d_flowV,
@@ -804,7 +817,7 @@ static bool runDisPyramidGpu(
                 buf.d_flowU, buf.d_flowV);
         }
 
-        for (int s = 0; s < info.smoothingPasses; ++s) {
+        for (int s = 0; s < params.smoothingPasses; ++s) {
             boxSmoothHorizontalKernel<<<imgGrid, block2D, 0, stream>>>(buf.d_flowU, buf.d_smoothTmp, buf.width, buf.height);
             boxSmoothVerticalKernel<<<imgGrid, block2D, 0, stream>>>(buf.d_smoothTmp, buf.d_flowU, buf.width, buf.height);
             boxSmoothHorizontalKernel<<<imgGrid, block2D, 0, stream>>>(buf.d_flowV, buf.d_smoothTmp, buf.width, buf.height);
@@ -830,8 +843,8 @@ static bool runDisPyramidGpu(
 
 } // namespace
 
-CudaDeviceInfo probeCudaDevice() {
-    CudaDeviceInfo out;
+RawCudaDeviceInfo probeCudaDeviceRaw() {
+    RawCudaDeviceInfo out;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
         return out;
@@ -847,8 +860,11 @@ CudaDeviceInfo probeCudaDevice() {
 
     out.available = true;
     out.deviceCount = count;
-    out.deviceName = QString::fromUtf8(prop.name).trimmed();
-    out.computeCapability = QStringLiteral("%1.%2").arg(prop.major).arg(prop.minor);
+    out.deviceName = prop.name;
+    while (!out.deviceName.empty() && out.deviceName.back() == ' ') {
+        out.deviceName.pop_back();
+    }
+    out.computeCapability = std::to_string(prop.major) + "." + std::to_string(prop.minor);
     out.multiProcessorCount = prop.multiProcessorCount;
     out.totalVramMb = static_cast<int>(prop.totalGlobalMem / (1024ULL * 1024ULL));
     out.cudaRuntimeVersion = rtVer;
@@ -856,22 +872,24 @@ CudaDeviceInfo probeCudaDevice() {
     return out;
 }
 
-FlowField computeOpticalFlowCuda(
+bool computeOpticalFlowCudaRaw(
     const float *prevGray,
     const float *currGray,
     int frameWidth,
     int frameHeight,
-    SmoothnessPreset preset) {
-    FlowField result;
-    auto [baseW, baseH] = computeFlowBaseDimensions(frameWidth, frameHeight, preset);
-    result.width = baseW;
-    result.height = baseH;
-    result.data.resize(static_cast<size_t>(baseW) * static_cast<size_t>(baseH) * 2, 0.0f);
+    const CudaFlowParams &params,
+    int &outWidth,
+    int &outHeight,
+    std::vector<float> &outFlowXY) {
+    auto [baseW, baseH] = computeFlowBaseDimensionsRaw(frameWidth, frameHeight, params);
+    outWidth = baseW;
+    outHeight = baseH;
+    outFlowXY.assign(static_cast<size_t>(baseW) * static_cast<size_t>(baseH) * 2, 0.0f);
 
-    if (cudaSetDevice(0) != cudaSuccess) return result;
+    if (cudaSetDevice(0) != cudaSuccess) return false;
 
     std::vector<LevelGpuBuffers> levels;
-    if (!allocateLevelBuffers(baseW, baseH, preset, levels)) return result;
+    if (!allocateLevelBuffers(baseW, baseH, params, levels)) return false;
 
     float *d_inPrev = nullptr;
     float *d_inCurr = nullptr;
@@ -882,6 +900,7 @@ FlowField computeOpticalFlowCuda(
     cudaStream_t stream = nullptr;
     cudaStreamCreate(&stream);
 
+    bool ok = false;
     if (cudaMalloc(&d_inPrev, fullBytes) == cudaSuccess &&
         cudaMalloc(&d_inCurr, fullBytes) == cudaSuccess &&
         cudaMalloc(&d_flowXY, flowBytes) == cudaSuccess) {
@@ -900,9 +919,10 @@ FlowField computeOpticalFlowCuda(
                 d_inCurr, frameWidth, frameHeight, levels[0].d_curr, baseW, baseH);
         }
 
-        if (runDisPyramidGpu(levels, d_flowXY, frameWidth, frameHeight, preset, stream)) {
-            cudaMemcpyAsync(result.data.data(), d_flowXY, flowBytes, cudaMemcpyDeviceToHost, stream);
+        if (runDisPyramidGpu(levels, d_flowXY, frameWidth, frameHeight, params, stream)) {
+            cudaMemcpyAsync(outFlowXY.data(), d_flowXY, flowBytes, cudaMemcpyDeviceToHost, stream);
             cudaStreamSynchronize(stream);
+            ok = true;
         }
     }
 
@@ -911,10 +931,10 @@ FlowField computeOpticalFlowCuda(
     cudaFree(d_flowXY);
     freeLevelBuffers(levels);
     cudaStreamDestroy(stream);
-    return result;
+    return ok;
 }
 
-struct CudaRenderEngine::Impl {
+struct RawCudaRenderEngine::Impl {
     int workW = 0;
     int workH = 0;
     int chromaW = 0;
@@ -923,16 +943,16 @@ struct CudaRenderEngine::Impl {
     int targetH = 0;
     int rotNorm = 0;
     bool useBt709 = true;
-    SmoothnessPreset preset = SmoothnessPreset::Balanced;
+    CudaFlowParams params;
 
     bool initialized = false;
     cudaStream_t stream = nullptr;
     cudaEvent_t syncEvt = nullptr;
-    QString lastError;
+    std::string lastError;
 
     bool checkCuda(cudaError_t err, const char *ctx) {
         if (err == cudaSuccess) return true;
-        lastError = QStringLiteral("%1: %2").arg(QString::fromUtf8(ctx), QString::fromUtf8(cudaGetErrorString(err)));
+        lastError = std::string(ctx) + ": " + cudaGetErrorString(err);
         return false;
     }
 
@@ -989,15 +1009,15 @@ struct CudaRenderEngine::Impl {
     }
 };
 
-CudaRenderEngine::CudaRenderEngine(
+RawCudaRenderEngine::RawCudaRenderEngine(
     int workWidth,
     int workHeight,
     int targetWidth,
     int targetHeight,
     int rotationDegrees,
     bool useBt709,
-    SmoothnessPreset preset)
-    : m_impl(std::make_unique<Impl>()) {
+    const CudaFlowParams &params)
+    : m_impl(new Impl()) {
     m_impl->workW = workWidth;
     m_impl->workH = workHeight;
     m_impl->chromaW = std::max(1, workWidth / 2);
@@ -1006,17 +1026,17 @@ CudaRenderEngine::CudaRenderEngine(
     m_impl->targetH = targetHeight;
     m_impl->rotNorm = ((rotationDegrees % 360) + 360) % 360;
     m_impl->useBt709 = useBt709;
-    m_impl->preset = preset;
+    m_impl->params = params;
 
     if (cudaSetDevice(0) != cudaSuccess) return;
     if (cudaStreamCreate(&m_impl->stream) != cudaSuccess) return;
     cudaEventCreateWithFlags(&m_impl->syncEvt, cudaEventDisableTiming);
 
-    auto [bw, bh] = computeFlowBaseDimensions(workWidth, workHeight, preset);
+    auto [bw, bh] = computeFlowBaseDimensionsRaw(workWidth, workHeight, params);
     m_impl->baseW = bw;
     m_impl->baseH = bh;
 
-    if (!allocateLevelBuffers(bw, bh, preset, m_impl->levels)) return;
+    if (!allocateLevelBuffers(bw, bh, params, m_impl->levels)) return;
 
     const size_t yBytes = static_cast<size_t>(workWidth) * static_cast<size_t>(workHeight);
     const size_t uvBytes = static_cast<size_t>(m_impl->chromaW) * static_cast<size_t>(m_impl->chromaH);
@@ -1036,7 +1056,7 @@ CudaRenderEngine::CudaRenderEngine(
     m_impl->initialized = true;
 }
 
-CudaRenderEngine::~CudaRenderEngine() {
+RawCudaRenderEngine::~RawCudaRenderEngine() {
     if (!m_impl) return;
     if (m_impl->stream) cudaStreamSynchronize(m_impl->stream);
     for (int s = 0; s < 2; ++s) {
@@ -1056,25 +1076,27 @@ CudaRenderEngine::~CudaRenderEngine() {
     freeLevelBuffers(m_impl->levels);
     if (m_impl->syncEvt) cudaEventDestroy(m_impl->syncEvt);
     if (m_impl->stream) cudaStreamDestroy(m_impl->stream);
+    delete m_impl;
+    m_impl = nullptr;
 }
 
-bool CudaRenderEngine::isInitialized() const {
+bool RawCudaRenderEngine::isInitialized() const {
     return m_impl && m_impl->initialized;
 }
 
-int CudaRenderEngine::baseFlowWidth() const {
+int RawCudaRenderEngine::baseFlowWidth() const {
     return m_impl ? m_impl->baseW : 0;
 }
 
-int CudaRenderEngine::baseFlowHeight() const {
+int RawCudaRenderEngine::baseFlowHeight() const {
     return m_impl ? m_impl->baseH : 0;
 }
 
-QString CudaRenderEngine::lastError() const {
-    return m_impl ? m_impl->lastError : QString();
+std::string RawCudaRenderEngine::lastError() const {
+    return m_impl ? m_impl->lastError : std::string();
 }
 
-bool CudaRenderEngine::waitForExternalCudaStream(void *cuStreamOpaque) {
+bool RawCudaRenderEngine::waitForExternalCudaStream(void *cuStreamOpaque) {
     if (!isInitialized() || !cuStreamOpaque || !m_impl->syncEvt) return true;
     auto extStream = reinterpret_cast<cudaStream_t>(cuStreamOpaque);
     if (extStream == m_impl->stream) return true;
@@ -1084,13 +1106,13 @@ bool CudaRenderEngine::waitForExternalCudaStream(void *cuStreamOpaque) {
     return m_impl->checkCuda(cudaStreamWaitEvent(m_impl->stream, m_impl->syncEvt, 0), "cudaStreamWaitEvent(ext)");
 }
 
-bool CudaRenderEngine::uploadFirstFrameFromCudaNv12(
+bool RawCudaRenderEngine::uploadFirstFrameFromCudaNv12(
     const uint8_t *d_srcY, int srcYStride,
     const uint8_t *d_srcUV, int srcUVStride,
     int srcW, int srcH, bool is10BitP010) {
     if (!isInitialized()) return false;
     if (!d_srcY || !d_srcUV || srcW <= 0 || srcH <= 0 || srcYStride <= 0 || srcUVStride <= 0) {
-        m_impl->lastError = QStringLiteral("Invalid CUDA NV12 frame geometry (%1x%2)").arg(srcW).arg(srcH);
+        m_impl->lastError = "Invalid CUDA NV12 frame geometry";
         return false;
     }
     m_impl->prevSlot = 0;
@@ -1115,14 +1137,14 @@ bool CudaRenderEngine::uploadFirstFrameFromCudaNv12(
     return m_impl->checkCuda(cudaGetLastError(), "uploadFirstFrameFromCudaNv12");
 }
 
-bool CudaRenderEngine::advanceAndUploadFromCudaNv12(
+bool RawCudaRenderEngine::advanceAndUploadFromCudaNv12(
     const uint8_t *d_srcY, int srcYStride,
     const uint8_t *d_srcUV, int srcUVStride,
     int srcW, int srcH, bool is10BitP010,
     bool computeFlow) {
     if (!isInitialized()) return false;
     if (!d_srcY || !d_srcUV || srcW <= 0 || srcH <= 0 || srcYStride <= 0 || srcUVStride <= 0) {
-        m_impl->lastError = QStringLiteral("Invalid CUDA NV12 frame geometry (%1x%2)").arg(srcW).arg(srcH);
+        m_impl->lastError = "Invalid CUDA NV12 frame geometry";
         return false;
     }
 
@@ -1151,9 +1173,9 @@ bool CudaRenderEngine::advanceAndUploadFromCudaNv12(
     if (computeFlow) {
         if (!runDisPyramidGpu(
                 m_impl->levels, m_impl->d_flowXY,
-                m_impl->workW, m_impl->workH, m_impl->preset, m_impl->stream)) {
-            if (m_impl->lastError.isEmpty()) {
-                m_impl->lastError = QStringLiteral("CUDA optical flow pyramid kernel error");
+                m_impl->workW, m_impl->workH, m_impl->params, m_impl->stream)) {
+            if (m_impl->lastError.empty()) {
+                m_impl->lastError = "CUDA optical flow pyramid kernel error";
             }
             return false;
         }
@@ -1166,7 +1188,7 @@ bool CudaRenderEngine::advanceAndUploadFromCudaNv12(
     return m_impl->checkCuda(cudaGetLastError(), "advanceAndUploadFromCudaNv12");
 }
 
-bool CudaRenderEngine::uploadFirstFrameFromHostYuv420P(
+bool RawCudaRenderEngine::uploadFirstFrameFromHostYuv420P(
     const uint8_t *yPtr, int yStride,
     const uint8_t *uPtr, int uStride,
     const uint8_t *vPtr, int vStride,
@@ -1208,7 +1230,7 @@ bool CudaRenderEngine::uploadFirstFrameFromHostYuv420P(
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool CudaRenderEngine::advanceAndUploadFromHostYuv420P(
+bool RawCudaRenderEngine::advanceAndUploadFromHostYuv420P(
     const uint8_t *yPtr, int yStride,
     const uint8_t *uPtr, int uStride,
     const uint8_t *vPtr, int vStride,
@@ -1256,14 +1278,14 @@ bool CudaRenderEngine::advanceAndUploadFromHostYuv420P(
     if (computeFlow) {
         return runDisPyramidGpu(
             m_impl->levels, m_impl->d_flowXY,
-            m_impl->workW, m_impl->workH, m_impl->preset, m_impl->stream);
+            m_impl->workW, m_impl->workH, m_impl->params, m_impl->stream);
     }
     const size_t flowBytes = static_cast<size_t>(m_impl->baseW) * static_cast<size_t>(m_impl->baseH) * sizeof(float2);
     CUDA_CHECK(cudaMemsetAsync(m_impl->d_flowXY, 0, flowBytes, m_impl->stream));
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool CudaRenderEngine::uploadFirstFrameFromHostNv12(
+bool RawCudaRenderEngine::uploadFirstFrameFromHostNv12(
     const uint8_t *yPtr, int yStride,
     const uint8_t *uvPtr, int uvStride,
     int srcW, int srcH) {
@@ -1277,7 +1299,7 @@ bool CudaRenderEngine::uploadFirstFrameFromHostNv12(
         m_impl->d_stageY, srcW, m_impl->d_stageU, srcCW * 2, srcW, srcH, false);
 }
 
-bool CudaRenderEngine::advanceAndUploadFromHostNv12(
+bool RawCudaRenderEngine::advanceAndUploadFromHostNv12(
     const uint8_t *yPtr, int yStride,
     const uint8_t *uvPtr, int uvStride,
     int srcW, int srcH,
@@ -1292,7 +1314,7 @@ bool CudaRenderEngine::advanceAndUploadFromHostNv12(
         m_impl->d_stageY, srcW, m_impl->d_stageU, srcCW * 2, srcW, srcH, false, computeFlow);
 }
 
-bool CudaRenderEngine::warpFrameToCudaNv12(
+bool RawCudaRenderEngine::warpFrameToCudaNv12(
     float t,
     uint8_t *d_dstY, int dstYStride,
     uint8_t *d_dstUV, int dstUVStride) {
@@ -1352,7 +1374,7 @@ bool CudaRenderEngine::warpFrameToCudaNv12(
     return m_impl->checkCuda(cudaGetLastError(), "warpFrameToCudaNv12Kernel");
 }
 
-bool CudaRenderEngine::warpFrameToHostNv12(
+bool RawCudaRenderEngine::warpFrameToHostNv12(
     float t,
     uint8_t *dstY, int dstYStride,
     uint8_t *dstUV, int dstUVStride) {
@@ -1376,7 +1398,7 @@ bool CudaRenderEngine::warpFrameToHostNv12(
     return m_impl->checkCuda(cudaStreamSynchronize(m_impl->stream), "warpFrameToHostNv12");
 }
 
-bool CudaRenderEngine::warpFrameToHostYuv420P(
+bool RawCudaRenderEngine::warpFrameToHostYuv420P(
     float t,
     uint8_t *dstY, int dstYStride,
     uint8_t *dstU, int dstUStride,

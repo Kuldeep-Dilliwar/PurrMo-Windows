@@ -28,6 +28,13 @@ jobs:
         with:
           arch: amd64
 
+      - name: Install CUDA Toolkit 12.6 (nvcc + cudart)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.6.3'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart"]'
+
       - name: Install Qt 6 (Desktop MSVC + Multimedia + ShaderTools + ImageFormats)
         uses: jurplel/install-qt-action@v4
         with:
@@ -77,15 +84,21 @@ jobs:
         run: |
           "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Configure CMake (Ninja + MSVC Release)
+      - name: Configure CMake (Ninja + MSVC Release + CUDA)
         run: |
-          cmake -S . -B build -G Ninja `
+          $cfgOut = cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" `
             -DFFMPEG_ROOT="C:/deps/ffmpeg" `
-            -DPURRMO_ENABLE_CUDA=OFF `
-            -DPURRMO_BUILD_TESTS=ON
+            -DPURRMO_ENABLE_CUDA=ON `
+            -DPURRMO_CUDA_PORTABLE=ON `
+            -DPURRMO_BUILD_TESTS=ON 2>&1
+          $cfgOut | ForEach-Object { $_ }
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
+          if (-not ($cfgOut -match "NVIDIA CUDA acceleration ENABLED")) {
+            throw "CUDA acceleration was NOT enabled during CMake configure!"
+          }
 
       - name: Build purrmo & purrmo_tests
         run: |
@@ -105,10 +118,19 @@ jobs:
           Copy-Item "build\purrmo.exe" "$pkgDir\PurrMo.exe" -Force
           Copy-Item "LICENSE", "README.md" "$pkgDir\" -Force
 
-          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --qmldir src/qml --release --no-translations "$pkgDir\PurrMo.exe"
+          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" `
+            --qmldir src/qml `
+            --release `
+            --no-translations `
+            --no-opengl-sw `
+            --no-system-dxc-compiler `
+            "$pkgDir\PurrMo.exe"
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
 
-          Copy-Item "C:\deps\ffmpeg\bin\*.dll" "$pkgDir\" -Force
+          # Copy only the FFmpeg shared libs PurrMo links (excludes huge unused avfilter/avdevice/postproc).
+          Get-ChildItem "C:\deps\ffmpeg\bin\*.dll" |
+            Where-Object { $_.Name -notmatch '^(avfilter|avdevice|postproc)-' } |
+            Copy-Item -Destination "$pkgDir\" -Force
 
           $sqliteCandidates = @(
             "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\sqlite3.dll",
@@ -121,12 +143,21 @@ jobs:
           }
           Copy-Item $sqliteDll "$pkgDir\sqlite3.dll" -Force
 
-          # Bundle MSVC x64 CRT runtime DLLs app-locally so the portable zip works without vc_redist preinstalled.
+          # Bundle MSVC x64 CRT runtime DLLs app-locally so the portable zip works without vc_redist installer.
           if ($env:VCToolsRedistDir) {
             $crtDirs = Get-ChildItem -Path "$env:VCToolsRedistDir\x64" -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
             foreach ($dir in $crtDirs) {
               Copy-Item "$($dir.FullName)\*.dll" "$pkgDir\" -Force
             }
+          }
+
+          # Prune vc_redist installer, QML debugger plugins, and unused non-Material control styles.
+          Remove-Item "$pkgDir\vc_redist.x64.exe" -Force -ErrorAction SilentlyContinue
+          Remove-Item "$pkgDir\qmltooling" -Recurse -Force -ErrorAction SilentlyContinue
+          foreach ($unusedStyle in @("FluentWinUI3", "Fusion", "Imagine", "Universal")) {
+            Remove-Item "$pkgDir\qml\QtQuick\Controls\$unusedStyle" -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item "$pkgDir\Qt6QuickControls2$unusedStyle*.dll" -Force -ErrorAction SilentlyContinue
+            Remove-Item "$pkgDir\qtquickcontrols2$($unusedStyle.ToLowerInvariant())*.dll" -Force -ErrorAction SilentlyContinue
           }
 
           foreach ($req in @("sqlite3.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "imageformats\qwebp.dll", "platforms\qwindows.dll")) {
@@ -135,11 +166,24 @@ jobs:
             }
           }
 
-          Write-Host "Inspecting PurrMo.exe PE imports:"
-          dumpbin /dependents "$pkgDir\PurrMo.exe"
+          Write-Host "Inspecting PurrMo.exe PE imports and GPU preference exports:"
+          $depsOut = dumpbin /dependents "$pkgDir\PurrMo.exe"
+          $depsOut | ForEach-Object { $_ }
+          if ($depsOut -match "cudart64|nvcuda\.dll") {
+            throw "PurrMo.exe must not hard-depend on cudart64 or nvcuda.dll in its import table!"
+          }
+          $expOut = dumpbin /exports "$pkgDir\PurrMo.exe"
+          $expOut | ForEach-Object { $_ }
+          if (-not ($expOut -match "NvOptimusEnablement")) {
+            throw "Expected NvOptimusEnablement export missing from PurrMo.exe!"
+          }
+          Write-Host "Inspecting FFmpeg avcodec/avformat dependencies:"
+          dumpbin /dependents "$pkgDir\avformat-*.dll" "$pkgDir\avcodec-*.dll"
 
           New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
           Compress-Archive -Path "$pkgDir\*" -DestinationPath "artifacts\PurrMo-Windows-x64.zip" -Force
+          $zipMb = [math]::Round((Get-Item "artifacts\PurrMo-Windows-x64.zip").Length / 1MB, 2)
+          Write-Host "Packaged PurrMo-Windows-x64.zip size: $zipMb MB"
 
       - name: Smoke-test packaged PurrMo.exe (isolated PATH, loads QML + FFmpeg + SQLite + WebP)
         run: |

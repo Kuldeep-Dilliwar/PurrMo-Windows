@@ -17,12 +17,16 @@ set(PURRMO_USE_CUDA FALSE)
 if(PURRMO_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_COMPILER)
         if(WIN32)
-            file(GLOB _PURRMO_WIN_NVCC
-                "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/*/bin/nvcc.exe"
-            )
-            if(_PURRMO_WIN_NVCC)
-                list(SORT _PURRMO_WIN_NVCC ORDER DESCENDING)
-                list(GET _PURRMO_WIN_NVCC 0 CMAKE_CUDA_COMPILER)
+            if(DEFINED ENV{CUDA_PATH} AND EXISTS "$ENV{CUDA_PATH}/bin/nvcc.exe")
+                set(CMAKE_CUDA_COMPILER "$ENV{CUDA_PATH}/bin/nvcc.exe")
+            else()
+                file(GLOB _PURRMO_WIN_NVCC
+                    "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/*/bin/nvcc.exe"
+                )
+                if(_PURRMO_WIN_NVCC)
+                    list(SORT _PURRMO_WIN_NVCC ORDER DESCENDING)
+                    list(GET _PURRMO_WIN_NVCC 0 CMAKE_CUDA_COMPILER)
+                endif()
             endif()
         else()
             if(EXISTS "/opt/cuda/bin/nvcc")
@@ -33,12 +37,23 @@ if(PURRMO_ENABLE_CUDA)
         endif()
     endif()
 
+    if(WIN32 AND MSVC)
+        if(NOT DEFINED ENV{CUDAFLAGS} OR NOT "$ENV{CUDAFLAGS}" MATCHES "allow-unsupported-compiler")
+            set(ENV{CUDAFLAGS} "$ENV{CUDAFLAGS} -allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+        endif()
+        if(NOT DEFINED CMAKE_CUDA_FLAGS OR NOT CMAKE_CUDA_FLAGS MATCHES "allow-unsupported-compiler")
+            string(APPEND CMAKE_CUDA_FLAGS " -allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+        endif()
+    endif()
+
     include(CheckLanguage)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
+        set(_PURRMO_AUTO_CUDA_ARCH FALSE)
         if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(_PURRMO_AUTO_CUDA_ARCH TRUE)
             if(WIN32 OR PURRMO_CUDA_PORTABLE OR NOT EXISTS "/dev/nvidiactl")
-                set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89")
+                set(CMAKE_CUDA_ARCHITECTURES "75-real;80-real;86-real;89-real;89-virtual")
             else()
                 set(CMAKE_CUDA_ARCHITECTURES "native")
             endif()
@@ -46,6 +61,10 @@ if(PURRMO_ENABLE_CUDA)
         set(CMAKE_CUDA_STANDARD 17)
         set(CMAKE_CUDA_STANDARD_REQUIRED ON)
         enable_language(CUDA)
+        if(_PURRMO_AUTO_CUDA_ARCH AND (WIN32 OR PURRMO_CUDA_PORTABLE) AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+            # CUDA 12.x supports Pascal (GTX 10-series SM 61) natively alongside Turing..Blackwell.
+            set(CMAKE_CUDA_ARCHITECTURES "61-real;75-real;80-real;86-real;89-real;89-virtual")
+        endif()
         find_package(CUDAToolkit QUIET)
         if(CUDAToolkit_FOUND)
             set(PURRMO_USE_CUDA TRUE)
@@ -156,6 +175,7 @@ set(PURRMO_CORE_SOURCES
     src/engine/video_warp_engine.h
     src/engine/video_warp_factory.cpp
     src/engine/cuda_optical_flow.cuh
+    src/engine/cuda_dis_raw.h
     src/engine/gl_compute_warp_engine.h
     src/engine/gl_compute_warp_engine.cpp
     src/engine/cpu_optical_flow_engine.h
@@ -183,7 +203,35 @@ set(PURRMO_CORE_SOURCES
 )
 
 if(PURRMO_USE_CUDA)
-    list(APPEND PURRMO_CORE_SOURCES src/engine/cuda_optical_flow.cu)
+    # Keep CUDA kernels isolated from Qt6 compile options/headers so MSVC+nvcc stays clean.
+    add_library(purrmo_cuda STATIC
+        src/engine/cuda_dis_raw.h
+        src/engine/cuda_optical_flow.cu
+    )
+    target_include_directories(purrmo_cuda PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    if(WIN32)
+        target_compile_definitions(purrmo_cuda PRIVATE
+            NOMINMAX
+            WIN32_LEAN_AND_MEAN
+            _CRT_SECURE_NO_WARNINGS
+            _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH
+        )
+        if(MSVC)
+            target_compile_options(purrmo_cuda PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler>
+                $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
+            )
+        endif()
+    endif()
+    if(TARGET CUDA::cudart_static)
+        target_link_libraries(purrmo_cuda PRIVATE CUDA::cudart_static)
+    else()
+        target_link_libraries(purrmo_cuda PRIVATE CUDA::cudart)
+    endif()
+    set_target_properties(purrmo_cuda PROPERTIES AUTOMOC OFF AUTORCC OFF)
+    list(APPEND PURRMO_CORE_SOURCES src/engine/cuda_optical_flow_bridge.cpp)
 endif()
 
 add_library(purrmo_core STATIC ${PURRMO_CORE_SOURCES})
@@ -204,7 +252,10 @@ if(WIN32)
         _CRT_SECURE_NO_WARNINGS
     )
     if(MSVC)
-        target_compile_options(purrmo_core PUBLIC /utf-8 $<$<CONFIG:RelWithDebInfo>:/Z7>)
+        target_compile_options(purrmo_core PUBLIC
+            $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+            $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:RelWithDebInfo>>:/Z7>
+        )
     endif()
 endif()
 
@@ -239,6 +290,7 @@ if(TARGET Qt6::QuickShapes)
 endif()
 
 if(PURRMO_USE_CUDA)
+    target_link_libraries(purrmo_core PUBLIC purrmo_cuda)
     if(TARGET CUDA::cudart_static)
         target_link_libraries(purrmo_core PUBLIC CUDA::cudart_static)
     else()
