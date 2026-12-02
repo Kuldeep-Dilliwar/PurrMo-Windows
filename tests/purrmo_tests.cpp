@@ -9,6 +9,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTemporaryDir>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "viewmodel/purrmo_viewmodel.h"
 
 extern "C" {
+#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
 
@@ -59,6 +61,79 @@ struct ScopedEnvVar {
         }
     }
 };
+
+void dumpVideoStats(const char *tag, const QString &path) {
+    AVFormatContext *f = nullptr;
+    if (avformat_open_input(&f, path.toUtf8().constData(), nullptr, nullptr) < 0) return;
+    avformat_find_stream_info(f, nullptr);
+    const int vi = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vi >= 0) {
+        const AVCodec *dc = avcodec_find_decoder(f->streams[vi]->codecpar->codec_id);
+        AVCodecContext *dctx = avcodec_alloc_context3(dc);
+        avcodec_parameters_to_context(dctx, f->streams[vi]->codecpar);
+        avcodec_open2(dctx, dc, nullptr);
+        AVPacket *p = av_packet_alloc();
+        AVFrame *fr = av_frame_alloc();
+        int nFr = 0;
+        while (av_read_frame(f, p) >= 0) {
+            if (p->stream_index == vi && avcodec_send_packet(dctx, p) >= 0) {
+                while (avcodec_receive_frame(dctx, fr) >= 0) {
+                    if (nFr < 3 || nFr == 30) {
+                        uint64_t ySum = 0, uSum = 0;
+                        uint8_t yMin = 255, yMax = 0, uMin = 255, uMax = 0;
+                        for (int r = 0; r < fr->height; ++r) {
+                            const uint8_t *yr = fr->data[0] + r * fr->linesize[0];
+                            for (int c = 0; c < fr->width; ++c) {
+                                ySum += yr[c];
+                                yMin = std::min(yMin, yr[c]);
+                                yMax = std::max(yMax, yr[c]);
+                            }
+                        }
+                        for (int r = 0; r < fr->height / 2; ++r) {
+                            const uint8_t *ur = fr->data[1] + r * fr->linesize[1];
+                            for (int c = 0; c < fr->width / 2; ++c) {
+                                uSum += ur[c];
+                                uMin = std::min(uMin, ur[c]);
+                                uMax = std::max(uMax, ur[c]);
+                            }
+                        }
+                        qWarning("[%s] f%d fmt=%d %dx%d Y=(%u..%u s=%llu) row10=%u row320=%u row600=%u U=(%u..%u s=%llu)",
+                                 tag, nFr, fr->format, fr->width, fr->height,
+                                 yMin, yMax, static_cast<unsigned long long>(ySum),
+                                 fr->data[0][std::min(10, fr->height - 1) * fr->linesize[0] + std::min(100, fr->width - 1)],
+                                 fr->data[0][std::min(320, fr->height - 1) * fr->linesize[0] + std::min(100, fr->width - 1)],
+                                 fr->data[0][std::min(600, fr->height - 1) * fr->linesize[0] + std::min(100, fr->width - 1)],
+                                 uMin, uMax, static_cast<unsigned long long>(uSum));
+                    }
+                    nFr++;
+                }
+            }
+            av_packet_unref(p);
+        }
+        qWarning("[%s] total=%d", tag, nFr);
+        av_frame_free(&fr);
+        av_packet_free(&p);
+        avcodec_free_context(&dctx);
+    }
+    avformat_close_input(&f);
+}
+
+void dumpSmallRenderDiagnostics(const char *outTag, const QString &samplePath, const QString &outMp4) {
+    dumpVideoStats("INPUT_SAMPLE", samplePath);
+    dumpVideoStats(outTag, outMp4);
+
+    CpuRenderEngine directCpu(64, 64, 64, 64, 0, true, SmoothnessPreset::Fast);
+    std::vector<uint8_t> sy(64 * 64, 180), su(32 * 32, 80), sv(32 * 32, 200);
+    std::vector<uint8_t> dy(64 * 64, 0), du(32 * 32, 0), dv(32 * 32, 0);
+    directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64);
+    directCpu.advanceAndUploadFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64, true);
+    directCpu.warpFrameToHostYuv420P(0.5f, dy.data(), 64, du.data(), 32, dv.data(), 32);
+    qWarning("[%s_DIRECT_CPU] r0=(%u,%u,%u) r32=(%u,%u,%u) r62=(%u,%u,%u)",
+             outTag,
+             dy[0], du[0], dv[0],
+             dy[32 * 64], du[16 * 32], dv[16 * 32],
+             dy[62 * 64], du[31 * 32], dv[31 * 32]);
+}
 
 void buildSyntheticMotionBlobs(int w, int h, float shiftX, float shiftY, std::vector<float> &prev, std::vector<float> &curr) {
     prev.resize(static_cast<size_t>(w) * h);
@@ -315,74 +390,7 @@ private slots:
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
         if (outFi.size() <= 20'000) {
-            auto dumpVideoStats = [](const char *tag, const QString &path) {
-                AVFormatContext *f = nullptr;
-                if (avformat_open_input(&f, path.toUtf8().constData(), nullptr, nullptr) < 0) return;
-                avformat_find_stream_info(f, nullptr);
-                int vi = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-                if (vi >= 0) {
-                    const AVCodec *dc = avcodec_find_decoder(f->streams[vi]->codecpar->codec_id);
-                    AVCodecContext *dctx = avcodec_alloc_context3(dc);
-                    avcodec_parameters_to_context(dctx, f->streams[vi]->codecpar);
-                    avcodec_open2(dctx, dc, nullptr);
-                    AVPacket *p = av_packet_alloc();
-                    AVFrame *fr = av_frame_alloc();
-                    int nFr = 0;
-                    while (av_read_frame(f, p) >= 0) {
-                        if (p->stream_index == vi && avcodec_send_packet(dctx, p) >= 0) {
-                            while (avcodec_receive_frame(dctx, fr) >= 0) {
-                                if (nFr < 3 || nFr == 30) {
-                                    uint64_t ySum = 0, uSum = 0;
-                                    uint8_t yMin = 255, yMax = 0, uMin = 255, uMax = 0;
-                                    for (int r = 0; r < fr->height; ++r) {
-                                        const uint8_t *yr = fr->data[0] + r * fr->linesize[0];
-                                        for (int c = 0; c < fr->width; ++c) {
-                                            ySum += yr[c];
-                                            yMin = std::min(yMin, yr[c]);
-                                            yMax = std::max(yMax, yr[c]);
-                                        }
-                                    }
-                                    for (int r = 0; r < fr->height / 2; ++r) {
-                                        const uint8_t *ur = fr->data[1] + r * fr->linesize[1];
-                                        for (int c = 0; c < fr->width / 2; ++c) {
-                                            uSum += ur[c];
-                                            uMin = std::min(uMin, ur[c]);
-                                            uMax = std::max(uMax, ur[c]);
-                                        }
-                                    }
-                                    qWarning("[%s] f%d fmt=%d %dx%d Y=(%u..%u s=%llu) row10=%u row320=%u row600=%u U=(%u..%u s=%llu)",
-                                             tag, nFr, fr->format, fr->width, fr->height,
-                                             yMin, yMax, static_cast<unsigned long long>(ySum),
-                                             fr->data[0][10 * fr->linesize[0] + 100],
-                                             fr->data[0][std::min(320, fr->height - 1) * fr->linesize[0] + 100],
-                                             fr->data[0][std::min(600, fr->height - 1) * fr->linesize[0] + 100],
-                                             uMin, uMax, static_cast<unsigned long long>(uSum));
-                                }
-                                nFr++;
-                            }
-                        }
-                        av_packet_unref(p);
-                    }
-                    qWarning("[%s] total=%d", tag, nFr);
-                    av_frame_free(&fr);
-                    av_packet_free(&p);
-                    avcodec_free_context(&dctx);
-                }
-                avformat_close_input(&f);
-            };
-            dumpVideoStats("INPUT_SAMPLE", samplePath);
-            dumpVideoStats("OUTPUT_CPU_X264", outMp4);
-
-            CpuRenderEngine directCpu(64, 64, 64, 64, 0, true, SmoothnessPreset::Fast);
-            std::vector<uint8_t> sy(64 * 64, 180), su(32 * 32, 80), sv(32 * 32, 200);
-            std::vector<uint8_t> dy(64 * 64, 0), du(32 * 32, 0), dv(32 * 32, 0);
-            directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64);
-            directCpu.advanceAndUploadFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64, true);
-            directCpu.warpFrameToHostYuv420P(0.5f, dy.data(), 64, du.data(), 32, dv.data(), 32);
-            qWarning("[DIRECT_CPU] r0=(%u,%u,%u) r32=(%u,%u,%u) r62=(%u,%u,%u)",
-                     dy[0], du[0], dv[0],
-                     dy[32 * 64], du[16 * 32], dv[16 * 32],
-                     dy[62 * 64], du[31 * 32], dv[31 * 32]);
+            dumpSmallRenderDiagnostics("OUTPUT_SAMPLE_CAT", samplePath, outMp4);
         }
         QVERIFY2(outFi.size() > 20'000,
                  qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
@@ -479,74 +487,7 @@ private slots:
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
         if (outFi.size() <= 20'000) {
-            auto dumpVideoStats = [](const char *tag, const QString &path) {
-                AVFormatContext *f = nullptr;
-                if (avformat_open_input(&f, path.toUtf8().constData(), nullptr, nullptr) < 0) return;
-                avformat_find_stream_info(f, nullptr);
-                int vi = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-                if (vi >= 0) {
-                    const AVCodec *dc = avcodec_find_decoder(f->streams[vi]->codecpar->codec_id);
-                    AVCodecContext *dctx = avcodec_alloc_context3(dc);
-                    avcodec_parameters_to_context(dctx, f->streams[vi]->codecpar);
-                    avcodec_open2(dctx, dc, nullptr);
-                    AVPacket *p = av_packet_alloc();
-                    AVFrame *fr = av_frame_alloc();
-                    int nFr = 0;
-                    while (av_read_frame(f, p) >= 0) {
-                        if (p->stream_index == vi && avcodec_send_packet(dctx, p) >= 0) {
-                            while (avcodec_receive_frame(dctx, fr) >= 0) {
-                                if (nFr < 3 || nFr == 30) {
-                                    uint64_t ySum = 0, uSum = 0;
-                                    uint8_t yMin = 255, yMax = 0, uMin = 255, uMax = 0;
-                                    for (int r = 0; r < fr->height; ++r) {
-                                        const uint8_t *yr = fr->data[0] + r * fr->linesize[0];
-                                        for (int c = 0; c < fr->width; ++c) {
-                                            ySum += yr[c];
-                                            yMin = std::min(yMin, yr[c]);
-                                            yMax = std::max(yMax, yr[c]);
-                                        }
-                                    }
-                                    for (int r = 0; r < fr->height / 2; ++r) {
-                                        const uint8_t *ur = fr->data[1] + r * fr->linesize[1];
-                                        for (int c = 0; c < fr->width / 2; ++c) {
-                                            uSum += ur[c];
-                                            uMin = std::min(uMin, ur[c]);
-                                            uMax = std::max(uMax, ur[c]);
-                                        }
-                                    }
-                                    qWarning("[%s] f%d fmt=%d %dx%d Y=(%u..%u s=%llu) row10=%u row320=%u row600=%u U=(%u..%u s=%llu)",
-                                             tag, nFr, fr->format, fr->width, fr->height,
-                                             yMin, yMax, static_cast<unsigned long long>(ySum),
-                                             fr->data[0][10 * fr->linesize[0] + 100],
-                                             fr->data[0][std::min(320, fr->height - 1) * fr->linesize[0] + 100],
-                                             fr->data[0][std::min(600, fr->height - 1) * fr->linesize[0] + 100],
-                                             uMin, uMax, static_cast<unsigned long long>(uSum));
-                                }
-                                nFr++;
-                            }
-                        }
-                        av_packet_unref(p);
-                    }
-                    qWarning("[%s] total=%d", tag, nFr);
-                    av_frame_free(&fr);
-                    av_packet_free(&p);
-                    avcodec_free_context(&dctx);
-                }
-                avformat_close_input(&f);
-            };
-            dumpVideoStats("INPUT_SAMPLE", samplePath);
-            dumpVideoStats("OUTPUT_CPU_X264", outMp4);
-
-            CpuRenderEngine directCpu(64, 64, 64, 64, 0, true, SmoothnessPreset::Fast);
-            std::vector<uint8_t> sy(64 * 64, 180), su(32 * 32, 80), sv(32 * 32, 200);
-            std::vector<uint8_t> dy(64 * 64, 0), du(32 * 32, 0), dv(32 * 32, 0);
-            directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64);
-            directCpu.advanceAndUploadFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64, true);
-            directCpu.warpFrameToHostYuv420P(0.5f, dy.data(), 64, du.data(), 32, dv.data(), 32);
-            qWarning("[DIRECT_CPU] r0=(%u,%u,%u) r32=(%u,%u,%u) r62=(%u,%u,%u)",
-                     dy[0], du[0], dv[0],
-                     dy[32 * 64], du[16 * 32], dv[16 * 32],
-                     dy[62 * 64], du[31 * 32], dv[31 * 32]);
+            dumpSmallRenderDiagnostics("OUTPUT_CPU_X264", samplePath, outMp4);
         }
         QVERIFY2(outFi.size() > 20'000,
                  qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
@@ -600,74 +541,7 @@ private slots:
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
         if (outFi.size() <= 20'000) {
-            auto dumpVideoStats = [](const char *tag, const QString &path) {
-                AVFormatContext *f = nullptr;
-                if (avformat_open_input(&f, path.toUtf8().constData(), nullptr, nullptr) < 0) return;
-                avformat_find_stream_info(f, nullptr);
-                int vi = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-                if (vi >= 0) {
-                    const AVCodec *dc = avcodec_find_decoder(f->streams[vi]->codecpar->codec_id);
-                    AVCodecContext *dctx = avcodec_alloc_context3(dc);
-                    avcodec_parameters_to_context(dctx, f->streams[vi]->codecpar);
-                    avcodec_open2(dctx, dc, nullptr);
-                    AVPacket *p = av_packet_alloc();
-                    AVFrame *fr = av_frame_alloc();
-                    int nFr = 0;
-                    while (av_read_frame(f, p) >= 0) {
-                        if (p->stream_index == vi && avcodec_send_packet(dctx, p) >= 0) {
-                            while (avcodec_receive_frame(dctx, fr) >= 0) {
-                                if (nFr < 3 || nFr == 30) {
-                                    uint64_t ySum = 0, uSum = 0;
-                                    uint8_t yMin = 255, yMax = 0, uMin = 255, uMax = 0;
-                                    for (int r = 0; r < fr->height; ++r) {
-                                        const uint8_t *yr = fr->data[0] + r * fr->linesize[0];
-                                        for (int c = 0; c < fr->width; ++c) {
-                                            ySum += yr[c];
-                                            yMin = std::min(yMin, yr[c]);
-                                            yMax = std::max(yMax, yr[c]);
-                                        }
-                                    }
-                                    for (int r = 0; r < fr->height / 2; ++r) {
-                                        const uint8_t *ur = fr->data[1] + r * fr->linesize[1];
-                                        for (int c = 0; c < fr->width / 2; ++c) {
-                                            uSum += ur[c];
-                                            uMin = std::min(uMin, ur[c]);
-                                            uMax = std::max(uMax, ur[c]);
-                                        }
-                                    }
-                                    qWarning("[%s] f%d fmt=%d %dx%d Y=(%u..%u s=%llu) row10=%u row320=%u row600=%u U=(%u..%u s=%llu)",
-                                             tag, nFr, fr->format, fr->width, fr->height,
-                                             yMin, yMax, static_cast<unsigned long long>(ySum),
-                                             fr->data[0][10 * fr->linesize[0] + 100],
-                                             fr->data[0][std::min(320, fr->height - 1) * fr->linesize[0] + 100],
-                                             fr->data[0][std::min(600, fr->height - 1) * fr->linesize[0] + 100],
-                                             uMin, uMax, static_cast<unsigned long long>(uSum));
-                                }
-                                nFr++;
-                            }
-                        }
-                        av_packet_unref(p);
-                    }
-                    qWarning("[%s] total=%d", tag, nFr);
-                    av_frame_free(&fr);
-                    av_packet_free(&p);
-                    avcodec_free_context(&dctx);
-                }
-                avformat_close_input(&f);
-            };
-            dumpVideoStats("INPUT_SAMPLE", samplePath);
-            dumpVideoStats("OUTPUT_CPU_X264", outMp4);
-
-            CpuRenderEngine directCpu(64, 64, 64, 64, 0, true, SmoothnessPreset::Fast);
-            std::vector<uint8_t> sy(64 * 64, 180), su(32 * 32, 80), sv(32 * 32, 200);
-            std::vector<uint8_t> dy(64 * 64, 0), du(32 * 32, 0), dv(32 * 32, 0);
-            directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64);
-            directCpu.advanceAndUploadFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64, true);
-            directCpu.warpFrameToHostYuv420P(0.5f, dy.data(), 64, du.data(), 32, dv.data(), 32);
-            qWarning("[DIRECT_CPU] r0=(%u,%u,%u) r32=(%u,%u,%u) r62=(%u,%u,%u)",
-                     dy[0], du[0], dv[0],
-                     dy[32 * 64], du[16 * 32], dv[16 * 32],
-                     dy[62 * 64], du[31 * 32], dv[31 * 32]);
+            dumpSmallRenderDiagnostics("OUTPUT_CPU_X264", samplePath, outMp4);
         }
         QVERIFY2(outFi.size() > 20'000,
                  qPrintable(QString("Expected outMp4 > 20KB, got %1 bytes (frames=%2, fps=%3)")
