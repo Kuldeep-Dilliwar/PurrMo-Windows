@@ -650,6 +650,12 @@ struct CpuRenderEngine::Impl {
             rgbPrev.b + (rgbCurr.b - rgbPrev.b) * uT};
     }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+    __declspec(noinline) Rgb3 callSampleWarpedNoInline(float uOut, float vOut, float uT) const {
+        return sampleWarpedRgbAtOutputUv(uOut, vOut, uT);
+    }
+#endif
+
     void ingestYuv420PIntoSlot(
         int slot,
         const uint8_t *yPtr, int yStride,
@@ -925,6 +931,27 @@ bool CpuRenderEngine::warpFrameToHostNv12(
     return true;
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(noinline) uint8_t sampleWarpedYNoInline(
+    const uint8_t *yP, const uint8_t *uP, const uint8_t *vP,
+    int w, int h, int cw, int ch, bool bt709, float u, float v) {
+    const float py = sampleBilinearU8Norm(yP, w, h, u, v);
+    const float pu = sampleBilinearU8Norm(uP, cw, ch, u, v);
+    const float pv = sampleBilinearU8Norm(vP, cw, ch, u, v);
+    return rgbToLimitedY(yuvToRgbBt(py, pu, pv, bt709), bt709);
+}
+#pragma optimize("", off)
+static __declspec(noinline) uint8_t sampleWarpedYNoOpt(
+    const uint8_t *yP, const uint8_t *uP, const uint8_t *vP,
+    int w, int h, int cw, int ch, bool bt709, float u, float v) {
+    const float py = sampleBilinearU8Norm(yP, w, h, u, v);
+    const float pu = sampleBilinearU8Norm(uP, cw, ch, u, v);
+    const float pv = sampleBilinearU8Norm(vP, cw, ch, u, v);
+    return rgbToLimitedY(yuvToRgbBt(py, pu, pv, bt709), bt709);
+}
+#pragma optimize("", on)
+#endif
+
 bool CpuRenderEngine::warpFrameToHostYuv420P(
     float t,
     uint8_t *dstY, int dstYStride,
@@ -982,17 +1009,26 @@ bool CpuRenderEngine::warpFrameToHostYuv420P(
         const Rgb3 ref600 = m_impl->sampleWarpedRgbAtOutputUv(100.5f * invTW, 600.5f * invTH, t);
         const float testU = 100.5f * invTW;
         const float testV = 600.5f * invTH;
-        const float fyCoord = clampf(testV * static_cast<float>(m_impl->workH) - 0.5f, 0.0f, static_cast<float>(m_impl->workH - 1));
-        const int y0Idx = static_cast<int>(fyCoord);
         const float pyManual = sampleBilinearU8Norm(m_impl->y[m_impl->prevSlot].data(), m_impl->workW, m_impl->workH, testU, testV);
         const float puManual = sampleBilinearU8Norm(m_impl->u[m_impl->prevSlot].data(), m_impl->chromaW, m_impl->chromaH, testU, testV);
         const float pvManual = sampleBilinearU8Norm(m_impl->v[m_impl->prevSlot].data(), m_impl->chromaW, m_impl->chromaH, testU, testV);
         const Rgb3 rgbManual = yuvToRgbBt(pyManual, puManual, pvManual, m_impl->useBt709);
-        qWarning("[CPU_MAIN_CHECK] threads=%d dstLS=(%d,%d,%d) refY10=%u refY600=%u manual=(%.4f,fy=%.2f,y0=%d,py=%.3f->%u) ySlotPost=(%u,%u) dstY=(%u,%u,%u) r0=(%u,%u,%u)",
+#if defined(_MSC_VER) && !defined(__clang__)
+        const uint8_t noInl600 = sampleWarpedYNoInline(
+            m_impl->y[m_impl->prevSlot].data(), m_impl->u[m_impl->prevSlot].data(), m_impl->v[m_impl->prevSlot].data(),
+            m_impl->workW, m_impl->workH, m_impl->chromaW, m_impl->chromaH, m_impl->useBt709, testU, testV);
+        const uint8_t noOpt600 = sampleWarpedYNoOpt(
+            m_impl->y[m_impl->prevSlot].data(), m_impl->u[m_impl->prevSlot].data(), m_impl->v[m_impl->prevSlot].data(),
+            m_impl->workW, m_impl->workH, m_impl->chromaW, m_impl->chromaH, m_impl->useBt709, testU, testV);
+        const Rgb3 viaNoInlRgb = m_impl->callSampleWarpedNoInline(testU, testV, t);
+        const uint8_t noInlMethod = rgbToLimitedY(viaNoInlRgb, m_impl->useBt709);
+#else
+        const uint8_t noInl600 = 0, noOpt600 = 0, noInlMethod = 0;
+#endif
+        qWarning("[CPU_MAIN_CHECK] threads=%d dstLS=(%d,%d,%d) refY10=%u refY600=%u manual=%u noInl=%u noOpt=%u noInlMeth=%u dstY=(%u,%u,%u) r0=(%u,%u,%u)",
                  m_impl->team.threadCount(), dstYStride, dstUStride, dstVStride,
                  rgbToLimitedY(ref10, m_impl->useBt709), rgbToLimitedY(ref600, m_impl->useBt709),
-                 testV, fyCoord, y0Idx, pyManual, rgbToLimitedY(rgbManual, m_impl->useBt709),
-                 m_impl->y[0][10 * 480 + 100], m_impl->y[0][600 * 480 + 100],
+                 rgbToLimitedY(rgbManual, m_impl->useBt709), noInl600, noOpt600, noInlMethod,
                  dstY[10 * static_cast<size_t>(dstYStride) + 100],
                  dstY[320 * static_cast<size_t>(dstYStride) + 100],
                  dstY[600 * static_cast<size_t>(dstYStride) + 100],
