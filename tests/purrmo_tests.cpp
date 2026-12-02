@@ -122,17 +122,33 @@ void dumpSmallRenderDiagnostics(const char *outTag, const QString &samplePath, c
     dumpVideoStats("INPUT_SAMPLE", samplePath);
     dumpVideoStats(outTag, outMp4);
 
-    CpuRenderEngine directCpu(64, 64, 64, 64, 0, true, SmoothnessPreset::Fast);
-    std::vector<uint8_t> sy(64 * 64, 180), su(32 * 32, 80), sv(32 * 32, 200);
-    std::vector<uint8_t> dy(64 * 64, 0), du(32 * 32, 0), dv(32 * 32, 0);
-    directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64);
-    directCpu.advanceAndUploadFromHostYuv420P(sy.data(), 64, su.data(), 32, sv.data(), 32, 64, 64, true);
-    directCpu.warpFrameToHostYuv420P(0.5f, dy.data(), 64, du.data(), 32, dv.data(), 32);
-    qWarning("[%s_DIRECT_CPU] r0=(%u,%u,%u) r32=(%u,%u,%u) r62=(%u,%u,%u)",
+    CpuRenderEngine directCpu(480, 640, 480, 640, 0, true, SmoothnessPreset::Fast);
+    std::vector<uint8_t> sy(512 * 640, 0), su(256 * 320, 0), sv(256 * 320, 0);
+    for (int r = 0; r < 640; ++r) {
+        const uint8_t yv = static_cast<uint8_t>(20 + (r * 200) / 640);
+        std::fill_n(&sy[r * 512], 480, yv);
+    }
+    for (int r = 0; r < 320; ++r) {
+        for (int c = 0; c < 240; ++c) {
+            su[r * 256 + c] = static_cast<uint8_t>(60 + (c * 120) / 240);
+            sv[r * 256 + c] = static_cast<uint8_t>(200 - (r * 100) / 320);
+        }
+    }
+    std::vector<uint8_t> dy(480 * 640, 0), du(240 * 320, 0), dv(240 * 320, 0);
+    directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 512, su.data(), 256, sv.data(), 256, 480, 640);
+    directCpu.warpFrameToHostYuv420P(0.0f, dy.data(), 480, du.data(), 240, dv.data(), 240);
+    qWarning("[%s_DIRECT_FIRST] r10=(%u,%u,%u) r320=(%u,%u,%u) r600=(%u,%u,%u)",
              outTag,
-             dy[0], du[0], dv[0],
-             dy[32 * 64], du[16 * 32], dv[16 * 32],
-             dy[62 * 64], du[31 * 32], dv[31 * 32]);
+             dy[10 * 480 + 100], du[5 * 240 + 50], dv[5 * 240 + 50],
+             dy[320 * 480 + 100], du[160 * 240 + 50], dv[160 * 240 + 50],
+             dy[600 * 480 + 100], du[300 * 240 + 50], dv[300 * 240 + 50]);
+    directCpu.advanceAndUploadFromHostYuv420P(sy.data(), 512, su.data(), 256, sv.data(), 256, 480, 640, true);
+    directCpu.warpFrameToHostYuv420P(0.5f, dy.data(), 480, du.data(), 240, dv.data(), 240);
+    qWarning("[%s_DIRECT_FLOW] r10=(%u,%u,%u) r320=(%u,%u,%u) r600=(%u,%u,%u)",
+             outTag,
+             dy[10 * 480 + 100], du[5 * 240 + 50], dv[5 * 240 + 50],
+             dy[320 * 480 + 100], du[160 * 240 + 50], dv[160 * 240 + 50],
+             dy[600 * 480 + 100], du[300 * 240 + 50], dv[300 * 240 + 50]);
 }
 
 void buildSyntheticMotionBlobs(int w, int h, float shiftX, float shiftY, std::vector<float> &prev, std::vector<float> &curr) {
@@ -512,6 +528,7 @@ private slots:
 
         ScopedEnvVar forceBackend("PURRMO_FORCE_BACKEND", "cpu");
         ScopedEnvVar forceEncoder("PURRMO_FORCE_ENCODER", "x264");
+        ScopedEnvVar diagFrames("PURRMO_DIAG_FRAMES", "1");
 
         ProcessVideoRequest req;
         req.inputPath = samplePath;
