@@ -82,7 +82,7 @@ jobs:
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
+            -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" `
             -DFFMPEG_ROOT="C:/deps/ffmpeg" `
             -DPURRMO_ENABLE_CUDA=OFF `
             -DPURRMO_BUILD_TESTS=ON
@@ -104,7 +104,7 @@ jobs:
           Copy-Item "build\purrmo.exe" "$pkgDir\PurrMo.exe" -Force
           Copy-Item "LICENSE", "README.md" "$pkgDir\" -Force
 
-          & windeployqt --qmldir src/qml --release --no-translations "$pkgDir\PurrMo.exe"
+          & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --qmldir src/qml --release --no-translations "$pkgDir\PurrMo.exe"
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
 
           Copy-Item "C:\deps\ffmpeg\bin\*.dll" "$pkgDir\" -Force
