@@ -642,6 +642,18 @@ struct CpuRenderEngine::Impl {
 
         const Rgb3 rgbPrev = yuvToRgbBt(py, pu, pv, useBt709);
         const Rgb3 rgbCurr = yuvToRgbBt(cy, cu, cv, useBt709);
+        if (qEnvironmentVariableIsSet("PURRMO_DIAG_CPU") &&
+            workW == 480 && workH == 640 &&
+            ((std::fabs(uOut - 100.5f / 480.0f) < 0.002f && std::fabs(vOut - 10.5f / 640.0f) < 0.002f) ||
+             (std::fabs(uOut - 100.5f / 480.0f) < 0.002f && std::fabs(vOut - 320.5f / 640.0f) < 0.002f))) {
+            static std::atomic<int> sampleLogCount{0};
+            if (sampleLogCount.fetch_add(1) < 6) {
+                qWarning("[CPU_SAMPLE] uOut=%.4f vOut=%.4f rot=%d wh=%dx%d cw=%dx%d ps=%d cs=%d prevUV=(%.4f,%.4f) yuv=(%.3f,%.3f,%.3f) rgb=(%.3f,%.3f,%.3f) yps0=%u yps320=%u",
+                         uOut, vOut, rotNorm, workW, workH, chromaW, chromaH, ps, cs,
+                         prevUCoord, prevVCoord, py, pu, pv, rgbPrev.r, rgbPrev.g, rgbPrev.b,
+                         y[ps][10 * workW + 100], y[ps][320 * workW + 100]);
+            }
+        }
         return {
             rgbPrev.r + (rgbCurr.r - rgbPrev.r) * uT,
             rgbPrev.g + (rgbCurr.g - rgbPrev.g) * uT,
@@ -740,7 +752,10 @@ CpuRenderEngine::CpuRenderEngine(
     int rotationDegrees,
     bool useBt709,
     SmoothnessPreset preset)
-    : m_impl(std::make_unique<Impl>(std::max(1u, std::thread::hardware_concurrency()))) {
+    : m_impl(std::make_unique<Impl>(
+          qEnvironmentVariableIsSet("PURRMO_CPU_SINGLE_THREAD")
+              ? 1
+              : std::max(1u, std::thread::hardware_concurrency()))) {
     m_impl->workW = workWidth;
     m_impl->workH = workHeight;
     m_impl->chromaW = std::max(1, workWidth / 2);
@@ -802,6 +817,16 @@ bool CpuRenderEngine::uploadFirstFrameFromHostYuv420P(
     m_impl->prevSlot = 0;
     m_impl->currSlot = 0;
     m_impl->ingestYuv420PIntoSlot(0, yPtr, yStride, uPtr, uStride, vPtr, vStride, srcW, srcH);
+    if (qEnvironmentVariableIsSet("PURRMO_DIAG_CPU") && srcW == 480 && srcH == 640) {
+        static std::atomic<int> ingestLogCount{0};
+        if (ingestLogCount.fetch_add(1) < 4) {
+            qWarning("[CPU_INGEST0] src=%dx%d ls=(%d,%d,%d) ySlot=(%u,%u,%u) uSlot=(%u,%u,%u) vSlot=(%u,%u,%u)",
+                     srcW, srcH, yStride, uStride, vStride,
+                     m_impl->y[0][10 * 480 + 100], m_impl->y[0][320 * 480 + 100], m_impl->y[0][600 * 480 + 100],
+                     m_impl->u[0][5 * 240 + 50], m_impl->u[0][160 * 240 + 50], m_impl->u[0][300 * 240 + 50],
+                     m_impl->v[0][5 * 240 + 50], m_impl->v[0][160 * 240 + 50], m_impl->v[0][300 * 240 + 50]);
+        }
+    }
     m_impl->extractCurrBaseGrayAndOptionalFlow(0, false);
     return true;
 }
@@ -961,6 +986,15 @@ bool CpuRenderEngine::warpFrameToHostYuv420P(
                 rgbToLimitedUv(avg, m_impl->useBt709, uVal, vVal);
                 uRow[cx] = uVal;
                 vRow[cx] = vVal;
+                if (qEnvironmentVariableIsSet("PURRMO_DIAG_CPU") && tw == 480 && th == 640 && cy == 5 && cx == 50) {
+                    static std::atomic<int> warpWriteLog{0};
+                    if (warpWriteLog.fetch_add(1) < 4) {
+                        qWarning("[CPU_WARP_WRITE] cy=%d cy0=%d cy1=%d oy0=%d ox0=%d dstLS=(%d,%d,%d) y0=%u u=%u v=%u | dy_at_y0=%u",
+                                 cy, cy0, cy1, oy0, ox0, dstYStride, dstUStride, dstVStride,
+                                 yRow0[ox0], uRow[cx], vRow[cx],
+                                 dstY[static_cast<size_t>(oy0) * dstYStride + ox0]);
+                    }
+                }
             }
         }
     });
