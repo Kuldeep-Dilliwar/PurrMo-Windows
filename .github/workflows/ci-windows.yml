@@ -174,8 +174,8 @@ jobs:
           }
           $expOut = dumpbin /exports "$pkgDir\PurrMo.exe"
           $expOut | ForEach-Object { $_ }
-          if (-not ($expOut -match "NvOptimusEnablement")) {
-            throw "Expected NvOptimusEnablement export missing from PurrMo.exe!"
+          if ($expOut -match "NvOptimusEnablement") {
+            throw "CUDA-enabled PurrMo.exe should not export NvOptimusEnablement (keep Qt Quick D3D11 UI on display iGPU)!"
           }
           Write-Host "Inspecting FFmpeg avcodec/avformat dependencies:"
           dumpbin /dependents "$pkgDir\avformat-*.dll" "$pkgDir\avcodec-*.dll"

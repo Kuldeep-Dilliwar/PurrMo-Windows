@@ -252,6 +252,7 @@ struct RenderResult {
     int totalOutputFrames = 0;
     qint64 renderElapsedMs = 0;
     float averageRenderFps = 0.0f;
+    QString perfSummary;
 
     bool wasFpsHardwareCapped() const { return requestedFps > fps; }
 };

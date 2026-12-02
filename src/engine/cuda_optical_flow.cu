@@ -755,14 +755,14 @@ inline dim3 gridFor2D(int w, int h) {
     return dim3((w + 31) / 32, (h + 7) / 8);
 }
 
-static bool runDisPyramidGpu(
+static void launchDisPyramidGpuKernels(
     std::vector<LevelGpuBuffers> &levels,
     float2 *d_flowXY,
     int frameWidth,
     int frameHeight,
     const CudaFlowParams &params,
     cudaStream_t stream) {
-    if (levels.empty()) return false;
+    if (levels.empty()) return;
     const int patchRadius = params.patchRadius;
     const int stride = std::max(2, patchRadius);
     const int numLevels = static_cast<int>(levels.size());
@@ -782,8 +782,8 @@ static bool runDisPyramidGpu(
 
     auto &coarsest = levels.back();
     const size_t coarsestBytes = static_cast<size_t>(coarsest.width) * static_cast<size_t>(coarsest.height) * sizeof(float);
-    CUDA_CHECK(cudaMemsetAsync(coarsest.d_flowU, 0, coarsestBytes, stream));
-    CUDA_CHECK(cudaMemsetAsync(coarsest.d_flowV, 0, coarsestBytes, stream));
+    cudaMemsetAsync(coarsest.d_flowU, 0, coarsestBytes, stream);
+    cudaMemsetAsync(coarsest.d_flowV, 0, coarsestBytes, stream);
 
     for (int lvl = numLevels - 1; lvl >= 0; --lvl) {
         auto &buf = levels[lvl];
@@ -837,7 +837,17 @@ static bool runDisPyramidGpu(
     packScaledFlowKernel<<<blocks1D, threads1D, 0, stream>>>(
         finest.d_flowU, finest.d_flowV, d_flowXY, baseSize,
         scaleX, scaleY, maxShiftX, maxShiftY);
+}
 
+static bool runDisPyramidGpu(
+    std::vector<LevelGpuBuffers> &levels,
+    float2 *d_flowXY,
+    int frameWidth,
+    int frameHeight,
+    const CudaFlowParams &params,
+    cudaStream_t stream) {
+    if (levels.empty()) return false;
+    launchDisPyramidGpuKernels(levels, d_flowXY, frameWidth, frameHeight, params, stream);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -982,6 +992,52 @@ struct RawCudaRenderEngine::Impl {
     int baseH = 0;
     std::vector<LevelGpuBuffers> levels;
     float2 *d_flowXY = nullptr;
+    cudaGraphExec_t disGraphExec[2] = {nullptr, nullptr};
+    const float *disGraphPrevPtr[2] = {nullptr, nullptr};
+    const float *disGraphCurrPtr[2] = {nullptr, nullptr};
+    bool disGraphFailed[2] = {false, false};
+
+    bool runDisPyramidCached() {
+        if (levels.empty()) return false;
+        const int parity = currSlot & 1;
+        const float *pPrev = levels[0].d_prev;
+        const float *pCurr = levels[0].d_curr;
+        if (disGraphExec[parity] && (disGraphPrevPtr[parity] != pPrev || disGraphCurrPtr[parity] != pCurr)) {
+            cudaGraphExecDestroy(disGraphExec[parity]);
+            disGraphExec[parity] = nullptr;
+            disGraphFailed[parity] = false;
+        }
+        if (!disGraphExec[parity] && !disGraphFailed[parity]) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                launchDisPyramidGpuKernels(levels, d_flowXY, workW, workH, params, stream);
+                if (cudaStreamEndCapture(stream, &graph) == cudaSuccess && graph) {
+                    cudaGraphExec_t exec = nullptr;
+                    if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec) {
+                        disGraphExec[parity] = exec;
+                        disGraphPrevPtr[parity] = pPrev;
+                        disGraphCurrPtr[parity] = pCurr;
+                    }
+                    cudaGraphDestroy(graph);
+                } else if (graph) {
+                    cudaGraphDestroy(graph);
+                }
+            }
+            if (!disGraphExec[parity]) {
+                disGraphFailed[parity] = true;
+            }
+        }
+        if (disGraphExec[parity]) {
+            return checkCuda(cudaGraphLaunch(disGraphExec[parity], stream), "cudaGraphLaunch(dis)");
+        }
+        if (!runDisPyramidGpu(levels, d_flowXY, workW, workH, params, stream)) {
+            if (lastError.empty()) {
+                lastError = "CUDA optical flow pyramid kernel error";
+            }
+            return false;
+        }
+        return true;
+    }
 
     bool ensureHostUploadStaging(int srcW, int srcH, bool semiPlanarNv12) {
         const size_t needY = static_cast<size_t>(srcW) * static_cast<size_t>(srcH);
@@ -1076,6 +1132,9 @@ RawCudaRenderEngine::~RawCudaRenderEngine() {
     cudaFree(m_impl->d_outYuvV);
     cudaFree(m_impl->d_flowXY);
     freeLevelBuffers(m_impl->levels);
+    for (int p = 0; p < 2; ++p) {
+        if (m_impl->disGraphExec[p]) cudaGraphExecDestroy(m_impl->disGraphExec[p]);
+    }
     if (m_impl->syncEvt) cudaEventDestroy(m_impl->syncEvt);
     if (m_impl->stream) cudaStreamDestroy(m_impl->stream);
     delete m_impl;
@@ -1177,12 +1236,7 @@ bool RawCudaRenderEngine::advanceAndUploadFromCudaNv12(
         m_impl->levels[0].d_curr, m_impl->baseW, m_impl->baseH);
 
     if (computeFlow) {
-        if (!runDisPyramidGpu(
-                m_impl->levels, m_impl->d_flowXY,
-                m_impl->workW, m_impl->workH, m_impl->params, m_impl->stream)) {
-            if (m_impl->lastError.empty()) {
-                m_impl->lastError = "CUDA optical flow pyramid kernel error";
-            }
+        if (!m_impl->runDisPyramidCached()) {
             return false;
         }
         return m_impl->checkCuda(cudaGetLastError(), "advanceAndUploadFromCudaNv12(flow)");
@@ -1282,9 +1336,7 @@ bool RawCudaRenderEngine::advanceAndUploadFromHostYuv420P(
         m_impl->levels[0].d_curr, m_impl->baseW, m_impl->baseH);
 
     if (computeFlow) {
-        return runDisPyramidGpu(
-            m_impl->levels, m_impl->d_flowXY,
-            m_impl->workW, m_impl->workH, m_impl->params, m_impl->stream);
+        return m_impl->runDisPyramidCached();
     }
     const size_t flowBytes = static_cast<size_t>(m_impl->baseW) * static_cast<size_t>(m_impl->baseH) * sizeof(float2);
     CUDA_CHECK(cudaMemsetAsync(m_impl->d_flowXY, 0, flowBytes, m_impl->stream));

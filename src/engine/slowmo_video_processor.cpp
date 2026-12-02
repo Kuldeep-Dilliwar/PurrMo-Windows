@@ -23,10 +23,15 @@ extern "C" {
 }
 
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QLibrary>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QStandardPaths>
 #include <QStorageInfo>
 #if PURRMO_HAS_CUDA
 #include <cuda_runtime.h>
@@ -81,6 +86,119 @@ struct ScopedWinRenderPriorityGuard {
     ScopedWinRenderPriorityGuard &operator=(const ScopedWinRenderPriorityGuard &) = delete;
 #endif
 };
+
+struct NvmlGpuTelemetry {
+    bool valid = false;
+    int pState = -1;
+    unsigned int smMHz = 0;
+    unsigned int maxSmMHz = 0;
+    unsigned int memMHz = 0;
+    unsigned int vidMHz = 0;
+    unsigned int maxVidMHz = 0;
+    unsigned int powerMw = 0;
+    unsigned int tempC = 0;
+
+    bool isThrottled() const {
+        if (!valid) return false;
+        if (pState >= 3) return true;
+        if (maxVidMHz > 0 && vidMHz > 0 && vidMHz * 100U < maxVidMHz * 85U) return true;
+        if (maxSmMHz > 0 && smMHz > 0 && smMHz * 100U < maxSmMHz * 80U) return true;
+        return false;
+    }
+
+    QString badgeTag() const {
+        if (!valid) return {};
+        const unsigned int mhz = (isThrottled() && vidMHz > 0) ? vidMHz : (smMHz > 0 ? smMHz : vidMHz);
+        if (mhz == 0) return {};
+        if (isThrottled()) {
+            return QStringLiteral(" \u00B7 Throttled P%1 %2MHz").arg(std::max(0, pState)).arg(mhz);
+        }
+        return QStringLiteral(" \u00B7 P%1 %2MHz").arg(std::max(0, pState)).arg(mhz);
+    }
+
+    QString summaryString() const {
+        if (!valid) return QStringLiteral("NVML=unavailable");
+        return QStringLiteral("P%1 SM %2/%3MHz Vid %4/%5MHz Mem %6MHz %7W %8C")
+            .arg(pState)
+            .arg(smMHz)
+            .arg(maxSmMHz)
+            .arg(vidMHz)
+            .arg(maxVidMHz)
+            .arg(memMHz)
+            .arg(static_cast<double>(powerMw) / 1000.0, 0, 'f', 1)
+            .arg(tempC);
+    }
+};
+
+NvmlGpuTelemetry sampleNvmlGpu0() {
+    NvmlGpuTelemetry out;
+    static QMutex nvmlMutex;
+    QMutexLocker locker(&nvmlMutex);
+
+    QStringList candidates;
+#ifdef _WIN32
+    candidates << QStringLiteral("nvml.dll")
+               << QStringLiteral("C:/Windows/System32/nvml.dll")
+               << (qEnvironmentVariable("ProgramW6432", QStringLiteral("C:/Program Files")) +
+                   QStringLiteral("/NVIDIA Corporation/NVSMI/nvml.dll"));
+#else
+    candidates << QStringLiteral("libnvidia-ml.so.1") << QStringLiteral("nvidia-ml");
+#endif
+
+    QLibrary lib;
+    for (const QString &cand : candidates) {
+        lib.setFileName(cand);
+        if (lib.load()) break;
+    }
+    if (!lib.isLoaded()) return out;
+
+    using InitFn = int (*)();
+    using ShutdownFn = int (*)();
+    using GetHandleFn = int (*)(unsigned int, void **);
+    using GetClockFn = int (*)(void *, int, unsigned int *);
+    using GetPStateFn = int (*)(void *, int *);
+    using GetUintFn = int (*)(void *, unsigned int *);
+    using GetTempFn = int (*)(void *, int, unsigned int *);
+
+    auto initFn = reinterpret_cast<InitFn>(lib.resolve("nvmlInit_v2"));
+    auto shutdownFn = reinterpret_cast<ShutdownFn>(lib.resolve("nvmlShutdown"));
+    auto getHandleFn = reinterpret_cast<GetHandleFn>(lib.resolve("nvmlDeviceGetHandleByIndex_v2"));
+    if (!initFn || !shutdownFn || !getHandleFn) {
+        lib.unload();
+        return out;
+    }
+    if (initFn() != 0) {
+        lib.unload();
+        return out;
+    }
+
+    void *dev = nullptr;
+    if (getHandleFn(0, &dev) == 0 && dev) {
+        auto getClk = reinterpret_cast<GetClockFn>(lib.resolve("nvmlDeviceGetClockInfo"));
+        auto getMaxClk = reinterpret_cast<GetClockFn>(lib.resolve("nvmlDeviceGetMaxClockInfo"));
+        auto getPState = reinterpret_cast<GetPStateFn>(lib.resolve("nvmlDeviceGetPerformanceState"));
+        auto getPower = reinterpret_cast<GetUintFn>(lib.resolve("nvmlDeviceGetPowerUsage"));
+        auto getTemp = reinterpret_cast<GetTempFn>(lib.resolve("nvmlDeviceGetTemperature"));
+
+        if (getClk) {
+            getClk(dev, 1, &out.smMHz);
+            getClk(dev, 2, &out.memMHz);
+            getClk(dev, 3, &out.vidMHz);
+        }
+        if (getMaxClk) {
+            getMaxClk(dev, 1, &out.maxSmMHz);
+            getMaxClk(dev, 3, &out.maxVidMHz);
+        }
+        if (getPState) getPState(dev, &out.pState);
+        if (getPower) getPower(dev, &out.powerMw);
+        if (getTemp) getTemp(dev, 0, &out.tempC);
+        out.valid = (out.smMHz > 0 || out.vidMHz > 0 || out.pState >= 0);
+    }
+
+    shutdownFn();
+    lib.unload();
+    return out;
+}
 
 QString avErrString(int errnum) {
     char buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -1015,6 +1133,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
     AVCodecContext *encCtx = nullptr;
     AVFormatContext *outFmt = nullptr;
     AVBufferRef *cudaHwDevCtx = nullptr;
+    AVBufferRef *nvencHwDevCtx = nullptr;
     AVBufferRef *vaapiHwDevCtx = nullptr;
     SwsContext *swsToYuv420 = nullptr;
     int swsInW = 0;
@@ -1028,6 +1147,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
     AVPacket *outPkt = av_packet_alloc();
     std::unique_ptr<IVideoWarpEngine> warpEngine;
     bool ownsAttachedCudaStream = false;
+    void *ownedNvencCudaStream = nullptr;
 
     auto releaseVideoPipelineContexts = [&]() {
         av_packet_free(&inPkt);
@@ -1045,19 +1165,31 @@ RenderResult SlowMoVideoProcessor::processVideo(
         avcodec_free_context(&encCtx);
         avcodec_free_context(&decCtx);
 #if PURRMO_HAS_CUDA
-        if (ownsAttachedCudaStream && cudaHwDevCtx) {
-            auto *hwDev = reinterpret_cast<AVHWDeviceContext *>(cudaHwDevCtx->data);
+        auto detachStreamFromCtx = [](AVBufferRef *devRef) {
+            if (!devRef) return;
+            auto *hwDev = reinterpret_cast<AVHWDeviceContext *>(devRef->data);
             auto *cudaDev = (hwDev && hwDev->hwctx)
                                 ? static_cast<AVCUDADeviceContext *>(hwDev->hwctx)
                                 : nullptr;
-            if (cudaDev) {
-                cudaDev->stream = nullptr;
-            }
+            if (cudaDev) cudaDev->stream = nullptr;
+        };
+        if (ownsAttachedCudaStream) {
+            detachStreamFromCtx(cudaHwDevCtx);
             ownsAttachedCudaStream = false;
+        }
+        if (ownedNvencCudaStream) {
+            detachStreamFromCtx(nvencHwDevCtx);
         }
 #endif
         av_buffer_unref(&vaapiHwDevCtx);
+        av_buffer_unref(&nvencHwDevCtx);
         av_buffer_unref(&cudaHwDevCtx);
+#if PURRMO_HAS_CUDA
+        if (ownedNvencCudaStream) {
+            cudaStreamDestroy(static_cast<cudaStream_t>(ownedNvencCudaStream));
+            ownedNvencCudaStream = nullptr;
+        }
+#endif
         if (inFmt) avformat_close_input(&inFmt);
         warpEngine.reset();
     };
@@ -1170,6 +1302,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
                                (av_hwdevice_ctx_create(
                                     &cudaHwDevCtx, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, AV_CUDA_USE_CURRENT_CONTEXT) >= 0);
     void *ffmpegCudaStream = nullptr;
+    void *nvencCudaStream = nullptr;
     if (hasCudaDevice && cudaHwDevCtx) {
         auto *hwDev = reinterpret_cast<AVHWDeviceContext *>(cudaHwDevCtx->data);
         auto *cudaDev = (hwDev && hwDev->hwctx)
@@ -1177,16 +1310,42 @@ RenderResult SlowMoVideoProcessor::processVideo(
                             : nullptr;
         if (cudaDev) {
             if (!cudaDev->stream && warpEngine->cudaStreamOpaque()) {
-                // Share the non-blocking CUDA warp stream across NVDEC/CUDA/NVENC to eliminate per-frame WDDM CPU syncs.
+                // Share the non-blocking warp stream with NVDEC so decoded surfaces require zero CPU sync.
                 cudaDev->stream = static_cast<CUstream>(warpEngine->cudaStreamOpaque());
                 ownsAttachedCudaStream = true;
             }
             ffmpegCudaStream = cudaDev->stream;
         }
+        // Separate non-blocking CUDA stream for NVENC so CUDA DIS/warp and NVENC ASIC overlap concurrently.
+        cudaStream_t encStream = nullptr;
+        if (cudaStreamCreateWithFlags(&encStream, cudaStreamNonBlocking) == cudaSuccess && encStream &&
+            av_hwdevice_ctx_create(
+                &nvencHwDevCtx, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, AV_CUDA_USE_CURRENT_CONTEXT) >= 0 &&
+            nvencHwDevCtx) {
+            auto *encHwDev = reinterpret_cast<AVHWDeviceContext *>(nvencHwDevCtx->data);
+            auto *encCudaDev = (encHwDev && encHwDev->hwctx)
+                                   ? static_cast<AVCUDADeviceContext *>(encHwDev->hwctx)
+                                   : nullptr;
+            if (encCudaDev) {
+                encCudaDev->stream = static_cast<CUstream>(encStream);
+                ownedNvencCudaStream = encStream;
+                nvencCudaStream = encStream;
+            } else {
+                av_buffer_unref(&nvencHwDevCtx);
+                cudaStreamDestroy(encStream);
+            }
+        } else {
+            if (encStream) cudaStreamDestroy(encStream);
+            av_buffer_unref(&nvencHwDevCtx);
+        }
+        if (!nvencCudaStream) {
+            nvencCudaStream = ffmpegCudaStream;
+        }
     }
 #else
     const bool hasCudaDevice = false;
     void *ffmpegCudaStream = nullptr;
+    void *nvencCudaStream = nullptr;
 #endif
 
     const int requestedFps = resolveTargetFps(request.targetFpsPreset, sourceFps, 360, request.customFps);
@@ -1295,7 +1454,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
 
             const char *profileStr = (request.outputQuality == OutputQualityPreset::Compact) ? "main" : "high";
             if (mode == ActiveEncoderPath::NvencCudaZeroCopy) {
-                AVBufferRef *framesRef = av_hwframe_ctx_alloc(cudaHwDevCtx);
+                AVBufferRef *framesRef = av_hwframe_ctx_alloc(nvencHwDevCtx ? nvencHwDevCtx : cudaHwDevCtx);
                 if (!framesRef) {
                     avcodec_free_context(&c);
                     return nullptr;
@@ -1305,7 +1464,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
                 fc->sw_format = AV_PIX_FMT_NV12;
                 fc->width = targetWidth;
                 fc->height = targetHeight;
-                fc->initial_pool_size = 24;
+                fc->initial_pool_size = 40;
                 if (av_hwframe_ctx_init(framesRef) < 0) {
                     av_buffer_unref(&framesRef);
                     avcodec_free_context(&c);
@@ -1319,8 +1478,8 @@ RenderResult SlowMoVideoProcessor::processVideo(
                 av_opt_set(c->priv_data, "rc-lookahead", "0", 0);
                 av_opt_set(c->priv_data, "lookahead_level", "0", 0);
                 av_opt_set(c->priv_data, "multipass", "disabled", 0);
-                av_opt_set(c->priv_data, "surfaces", "16", 0);
-                av_opt_set(c->priv_data, "delay", "8", 0);
+                av_opt_set(c->priv_data, "surfaces", "32", 0);
+                av_opt_set(c->priv_data, "delay", "16", 0);
                 if (tryWithProfileOpt) av_opt_set(c->priv_data, "profile", profileStr, 0);
             } else if (mode == ActiveEncoderPath::NvencHostNv12) {
                 c->pix_fmt = AV_PIX_FMT_NV12;
@@ -1329,8 +1488,8 @@ RenderResult SlowMoVideoProcessor::processVideo(
                 av_opt_set(c->priv_data, "rc", "vbr", 0);
                 av_opt_set(c->priv_data, "rc-lookahead", "0", 0);
                 av_opt_set(c->priv_data, "multipass", "disabled", 0);
-                av_opt_set(c->priv_data, "surfaces", "16", 0);
-                av_opt_set(c->priv_data, "delay", "8", 0);
+                av_opt_set(c->priv_data, "surfaces", "32", 0);
+                av_opt_set(c->priv_data, "delay", "16", 0);
                 if (tryWithProfileOpt) av_opt_set(c->priv_data, "profile", profileStr, 0);
             } else if (mode == ActiveEncoderPath::VaapiHw) {
                 AVBufferRef *framesRef = av_hwframe_ctx_alloc(vaapiHwDevCtx);
@@ -1556,12 +1715,24 @@ RenderResult SlowMoVideoProcessor::processVideo(
     qint64 lastProgressEmitMs = -1000;
     bool decodeDone = false;
 
+    QElapsedTimer stageTimer;
+    stageTimer.start();
+    qint64 totalDecodeNs = 0;
+    qint64 totalUploadFlowNs = 0;
+    qint64 totalWarpNs = 0;
+    qint64 totalEncSendNs = 0;
+    qint64 totalEncDrainNs = 0;
+    NvmlGpuTelemetry nvmlMidSample;
+    int nvmlSampleStage = 0;
+
     auto drainVideoEncoder = [&](bool eof) -> bool {
+        const qint64 t0 = stageTimer.nsecsElapsed();
         if (eof) avcodec_send_frame(encCtx, nullptr);
         while (true) {
             const int rc = avcodec_receive_packet(encCtx, outPkt);
             if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
             if (rc < 0) {
+                totalEncDrainNs += (stageTimer.nsecsElapsed() - t0);
                 frameFailureDetail = QStringLiteral("Encoder error (%1): %2").arg(rc).arg(avErrString(rc));
                 return false;
             }
@@ -1570,6 +1741,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
             const int writeRc = av_interleaved_write_frame(outFmt, outPkt);
             av_packet_unref(outPkt);
             if (writeRc < 0) {
+                totalEncDrainNs += (stageTimer.nsecsElapsed() - t0);
                 if (writeRc == AVERROR(ENOSPC)) {
                     frameFailureDetail = QStringLiteral(
                         "Ran out of disk space while writing output MP4 at %1 frames (~%2). Free disk space or use Compact / Full HD quality.")
@@ -1581,10 +1753,12 @@ RenderResult SlowMoVideoProcessor::processVideo(
                 return false;
             }
         }
+        totalEncDrainNs += (stageTimer.nsecsElapsed() - t0);
         return true;
     };
 
     auto encodeWarpedFrame = [&](float t, qint64 presentationTimeUs) -> bool {
+        const qint64 tWarp0 = stageTimer.nsecsElapsed();
         av_frame_unref(encFrame);
         if (activeEncoderPath == ActiveEncoderPath::NvencCudaZeroCopy) {
             int bufRc = av_hwframe_get_buffer(encCtx->hw_frames_ctx, encFrame, 0);
@@ -1598,7 +1772,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
             }
             if (!warpEngine->warpFrameToCudaNv12Async(
                     t, encFrame->data[0], encFrame->linesize[0],
-                    encFrame->data[1], encFrame->linesize[1], ffmpegCudaStream)) {
+                    encFrame->data[1], encFrame->linesize[1], nvencCudaStream)) {
                 frameFailureDetail = warpEngine->lastError().isEmpty()
                                          ? QStringLiteral("CUDA frame warp failed.")
                                          : warpEngine->lastError();
@@ -1667,16 +1841,21 @@ RenderResult SlowMoVideoProcessor::processVideo(
                 return false;
             }
         }
+        totalWarpNs += (stageTimer.nsecsElapsed() - tWarp0);
 
         qint64 encPts = av_rescale_q(presentationTimeUs, AVRational{1, AV_TIME_BASE}, encCtx->time_base);
         if (lastEncPts >= 0 && encPts <= lastEncPts) encPts = lastEncPts + 1;
         lastEncPts = encPts;
         encFrame->pts = encPts;
 
+        const qint64 tSend0 = stageTimer.nsecsElapsed();
         int sendRc = avcodec_send_frame(encCtx, encFrame);
+        totalEncSendNs += (stageTimer.nsecsElapsed() - tSend0);
         if (sendRc == AVERROR(EAGAIN)) {
             if (!drainVideoEncoder(false)) return false;
+            const qint64 tSend1 = stageTimer.nsecsElapsed();
             sendRc = avcodec_send_frame(encCtx, encFrame);
+            totalEncSendNs += (stageTimer.nsecsElapsed() - tSend1);
         }
         if (sendRc < 0) {
             frameFailureDetail = QStringLiteral("%1 encode submission failed (%2): %3")
@@ -1806,7 +1985,10 @@ RenderResult SlowMoVideoProcessor::processVideo(
             firstVideoSrcPtsUs = ptsUs;
             lastVideoSrcPtsUs = ptsUs;
             const auto first = frameScheduler.onFirstSourceFrame(ptsUs);
-            if (!uploadDecodedFrame(f, true, false)) return false;
+            const qint64 tUp0 = stageTimer.nsecsElapsed();
+            const bool upOk = uploadDecodedFrame(f, true, false);
+            totalUploadFlowNs += (stageTimer.nsecsElapsed() - tUp0);
+            if (!upOk) return false;
             if (!encodeWarpedFrame(first.t, first.presentationTimeUs)) return false;
             hasPrevFrame = true;
             sourceFramesProcessed = 1;
@@ -1814,12 +1996,28 @@ RenderResult SlowMoVideoProcessor::processVideo(
             if (ptsUs > lastVideoSrcPtsUs) lastVideoSrcPtsUs = ptsUs;
             const auto scheduledFrames = frameScheduler.onNextSourceFrame(ptsUs);
             const bool needFlow = FrameRateScheduler::requiresOpticalFlow(scheduledFrames);
-            if (!uploadDecodedFrame(f, false, needFlow)) return false;
+            const qint64 tUp0 = stageTimer.nsecsElapsed();
+            const bool upOk = uploadDecodedFrame(f, false, needFlow);
+            totalUploadFlowNs += (stageTimer.nsecsElapsed() - tUp0);
+            if (!upOk) return false;
             for (const auto &scheduled : scheduledFrames) {
                 if (isCancelled.load()) return false;
                 if (!encodeWarpedFrame(scheduled.t, scheduled.presentationTimeUs)) return false;
             }
             sourceFramesProcessed++;
+        }
+
+        const bool shouldSampleNvml =
+            ((nvmlSampleStage == 0 && outputFrameCount >= 180) ||
+             (nvmlSampleStage == 1 && outputFrameCount >= 900)) &&
+            (hasCudaDevice || activeEncoderPath == ActiveEncoderPath::NvencCudaZeroCopy ||
+             activeEncoderPath == ActiveEncoderPath::NvencHostNv12);
+        if (shouldSampleNvml) {
+            nvmlSampleStage++;
+            const auto sampled = sampleNvmlGpu0();
+            if (sampled.valid) nvmlMidSample = sampled;
+        } else if (nvmlSampleStage == 0 && outputFrameCount >= 180) {
+            nvmlSampleStage = 2;
         }
 
         if (onProgress) {
@@ -1835,11 +2033,12 @@ RenderResult SlowMoVideoProcessor::processVideo(
                 prog.currentSourceFrame = sourceFramesProcessed;
                 prog.estimatedSourceFrames = estimatedSourceFrames;
                 prog.generatedOutputFrames = outputFrameCount;
-                prog.stageLabel = QStringLiteral("%1\u00D7%2 \u00B7 Frame %3 (%4)")
+                prog.stageLabel = QStringLiteral("%1\u00D7%2 \u00B7 Frame %3 (%4%5)")
                                       .arg(targetWidth)
                                       .arg(targetHeight)
                                       .arg(outputFrameCount)
-                                      .arg(modeBadge);
+                                      .arg(modeBadge)
+                                      .arg(nvmlMidSample.badgeTag());
                 prog.currentFps = liveFps;
                 prog.elapsedMs = elapsedMs;
                 prog.estimatedRemainingMs = tracked.estimatedRemainingMs;
@@ -1862,9 +2061,15 @@ RenderResult SlowMoVideoProcessor::processVideo(
             break;
         }
         if (inPkt->stream_index == videoIdx) {
+            const qint64 tDec0 = stageTimer.nsecsElapsed();
             int decSendRc = avcodec_send_packet(decCtx, inPkt);
+            totalDecodeNs += (stageTimer.nsecsElapsed() - tDec0);
             if (decSendRc == AVERROR(EAGAIN)) {
-                while (!decodeDone && avcodec_receive_frame(decCtx, decFrame) >= 0) {
+                while (!decodeDone) {
+                    const qint64 tRecv0 = stageTimer.nsecsElapsed();
+                    const int recvRc = avcodec_receive_frame(decCtx, decFrame);
+                    totalDecodeNs += (stageTimer.nsecsElapsed() - tRecv0);
+                    if (recvRc < 0) break;
                     if (!processDecodedFrame(decFrame)) {
                         av_packet_unref(inPkt);
                         return failCleanup(isCancelled.load()
@@ -1875,10 +2080,16 @@ RenderResult SlowMoVideoProcessor::processVideo(
                     }
                     av_frame_unref(decFrame);
                 }
+                const qint64 tDec1 = stageTimer.nsecsElapsed();
                 decSendRc = avcodec_send_packet(decCtx, inPkt);
+                totalDecodeNs += (stageTimer.nsecsElapsed() - tDec1);
             }
             if (decSendRc >= 0) {
-                while (!decodeDone && avcodec_receive_frame(decCtx, decFrame) >= 0) {
+                while (!decodeDone) {
+                    const qint64 tRecv0 = stageTimer.nsecsElapsed();
+                    const int recvRc = avcodec_receive_frame(decCtx, decFrame);
+                    totalDecodeNs += (stageTimer.nsecsElapsed() - tRecv0);
+                    if (recvRc < 0) break;
                     if (!processDecodedFrame(decFrame)) {
                         av_packet_unref(inPkt);
                         return failCleanup(isCancelled.load()
@@ -1922,6 +2133,49 @@ RenderResult SlowMoVideoProcessor::processVideo(
         return failCleanup(trailerRc == AVERROR(ENOSPC)
                                ? QStringLiteral("Out of disk space finalizing MP4 container.")
                                : QStringLiteral("Failed to finalize MP4 trailer (%1): %2").arg(trailerRc).arg(avErrString(trailerRc)));
+    }
+
+    const QString pathTag = [&]() -> QString {
+        switch (activeEncoderPath) {
+        case ActiveEncoderPath::NvencCudaZeroCopy: return QStringLiteral("NVDEC+CUDAZeroCopy+NVENC");
+        case ActiveEncoderPath::NvencHostNv12: return QStringLiteral("%1+HostNV12+NVENC").arg(warpEngine->backendShortTag());
+        case ActiveEncoderPath::VaapiHw: return QStringLiteral("%1+VAAPI").arg(warpEngine->backendShortTag());
+        case ActiveEncoderPath::AmfHostNv12: return QStringLiteral("%1+AMF").arg(warpEngine->backendShortTag());
+        case ActiveEncoderPath::QsvHostNv12: return QStringLiteral("%1+QSV").arg(warpEngine->backendShortTag());
+        case ActiveEncoderPath::Libx264: return QStringLiteral("%1+x264").arg(warpEngine->backendShortTag());
+        }
+        return warpEngine->backendShortTag();
+    }();
+    if ((nvmlSampleStage < 2 || !nvmlMidSample.valid) &&
+        (hasCudaDevice || activeEncoderPath == ActiveEncoderPath::NvencCudaZeroCopy ||
+         activeEncoderPath == ActiveEncoderPath::NvencHostNv12)) {
+        const auto sampled = sampleNvmlGpu0();
+        if (sampled.valid) nvmlMidSample = sampled;
+    }
+    const qint64 videoPassMs = std::max<qint64>(1, elapsedTimer.elapsed());
+    const double nOut = static_cast<double>(std::max(1, outputFrameCount));
+    const QString perfReport = QStringLiteral("%1 | %2f in %3ms (%4 fps) | dec=%5ms flow=%6ms warp=%7ms send=%8ms drain=%9ms/outFrame | %10")
+                                   .arg(pathTag)
+                                   .arg(outputFrameCount)
+                                   .arg(videoPassMs)
+                                   .arg((nOut * 1000.0) / static_cast<double>(videoPassMs), 0, 'f', 1)
+                                   .arg(static_cast<double>(totalDecodeNs) / (nOut * 1e6), 0, 'f', 3)
+                                   .arg(static_cast<double>(totalUploadFlowNs) / (nOut * 1e6), 0, 'f', 3)
+                                   .arg(static_cast<double>(totalWarpNs) / (nOut * 1e6), 0, 'f', 3)
+                                   .arg(static_cast<double>(totalEncSendNs) / (nOut * 1e6), 0, 'f', 3)
+                                   .arg(static_cast<double>(totalEncDrainNs) / (nOut * 1e6), 0, 'f', 3)
+                                   .arg(nvmlMidSample.summaryString());
+    qInfo().noquote() << "[PurrMo Perf]" << perfReport;
+    {
+        const QString perfDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        if (!perfDir.isEmpty()) {
+            QDir().mkpath(perfDir);
+            QFile pf(QDir(perfDir).filePath(QStringLiteral("last_render_perf.txt")));
+            if (pf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+                pf.write(perfReport.toUtf8());
+                pf.write("\n");
+            }
+        }
     }
 
     // Tear down video codecs/containers cleanly before audio pass
@@ -2045,6 +2299,7 @@ RenderResult SlowMoVideoProcessor::processVideo(
     result.totalOutputFrames = outputFrameCount;
     result.renderElapsedMs = totalElapsedMs;
     result.averageRenderFps = avgRenderFps;
+    result.perfSummary = perfReport;
     return result;
 }
 
