@@ -100,6 +100,7 @@ jobs:
       - name: Bundle standalone portable Windows package (windeployqt + FFmpeg + SQLite3)
         run: |
           $pkgDir = "dist\PurrMo-Windows-x64"
+          Remove-Item $pkgDir -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
           Copy-Item "build\purrmo.exe" "$pkgDir\PurrMo.exe" -Force
           Copy-Item "LICENSE", "README.md" "$pkgDir\" -Force
@@ -108,14 +109,34 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
 
           Copy-Item "C:\deps\ffmpeg\bin\*.dll" "$pkgDir\" -Force
-          $sqliteDll = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\sqlite3.dll"
-          if (Test-Path $sqliteDll) {
-            Copy-Item $sqliteDll "$pkgDir\" -Force
+
+          $sqliteCandidates = @(
+            "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\sqlite3.dll",
+            "C:\vcpkg\installed\x64-windows\bin\sqlite3.dll",
+            "build\sqlite3.dll"
+          ) | Where-Object { $_ -and (Test-Path $_) }
+          $sqliteDll = $sqliteCandidates | Select-Object -First 1
+          if (-not $sqliteDll) {
+            throw "Expected sqlite3.dll was not found in vcpkg or build directory!"
+          }
+          Copy-Item $sqliteDll "$pkgDir\sqlite3.dll" -Force
+
+          # Bundle MSVC x64 CRT runtime DLLs app-locally so the portable zip works without vc_redist preinstalled.
+          if ($env:VCToolsRedistDir) {
+            $crtDirs = Get-ChildItem -Path "$env:VCToolsRedistDir\x64" -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+            foreach ($dir in $crtDirs) {
+              Copy-Item "$($dir.FullName)\*.dll" "$pkgDir\" -Force
+            }
           }
 
-          if (-not (Test-Path "$pkgDir\imageformats\qwebp.dll")) {
-            throw "Expected imageformats\qwebp.dll missing from windeployqt output!"
+          foreach ($req in @("sqlite3.dll", "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "imageformats\qwebp.dll", "platforms\qwindows.dll")) {
+            if (-not (Test-Path "$pkgDir\$req")) {
+              throw "Expected runtime dependency '$req' missing from standalone package!"
+            }
           }
+
+          Write-Host "Inspecting PurrMo.exe PE imports:"
+          dumpbin /dependents "$pkgDir\PurrMo.exe"
 
           New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
           Compress-Archive -Path "$pkgDir\*" -DestinationPath "artifacts\PurrMo-Windows-x64.zip" -Force
@@ -123,24 +144,41 @@ jobs:
       - name: Smoke-test packaged PurrMo.exe (isolated PATH, loads QML + FFmpeg + SQLite + WebP)
         run: |
           $pkgDir = (Resolve-Path "dist\PurrMo-Windows-x64").Path
+          $smokeDir = Join-Path $env:RUNNER_TEMP "purrmo_smoke_pkg"
+          Remove-Item $smokeDir -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item $pkgDir $smokeDir -Recurse -Force
+
+          # windeployqt intentionally deploys qwindows.dll for end users; add qoffscreen.dll only in the ephemeral smoke copy.
+          $qoffscreen = Join-Path $env:QT_ROOT_DIR "plugins\platforms\qoffscreen.dll"
+          if (-not (Test-Path $qoffscreen)) {
+            throw "Expected Qt offscreen plugin not found at $qoffscreen"
+          }
+          Copy-Item $qoffscreen (Join-Path $smokeDir "platforms\qoffscreen.dll") -Force
+
           $savedPath = $env:PATH
           $savedPluginPath = $env:QT_PLUGIN_PATH
           $savedQmlPath = $env:QML2_IMPORT_PATH
-          $env:PATH = "$pkgDir;C:\Windows\System32;C:\Windows"
+          $savedForceStderr = $env:QT_FORCE_STDERR_LOGGING
+          $env:PATH = "$smokeDir;C:\Windows\System32;C:\Windows"
           Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
           Remove-Item Env:QML2_IMPORT_PATH -ErrorAction SilentlyContinue
           Remove-Item Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
           $env:QT_QPA_PLATFORM = "offscreen"
+          $env:QT_FORCE_STDERR_LOGGING = "1"
           $env:LOCALAPPDATA = "$env:RUNNER_TEMP\purrmo_smoke_local"
           $env:APPDATA = "$env:RUNNER_TEMP\purrmo_smoke_roaming"
+          $outLog = "$env:RUNNER_TEMP\purrmo_smoke_out.log"
           $errLog = "$env:RUNNER_TEMP\purrmo_smoke_err.log"
+          Remove-Item $outLog, $errLog -Force -ErrorAction SilentlyContinue
           try {
-            $proc = Start-Process -FilePath "$pkgDir\PurrMo.exe" -ArgumentList "--smoke-test" -RedirectStandardError $errLog -NoNewWindow -PassThru
+            $proc = Start-Process -FilePath "$smokeDir\PurrMo.exe" -ArgumentList "--smoke-test" -WorkingDirectory $smokeDir -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
             if (-not $proc.WaitForExit(30000)) {
               $proc.Kill()
+              if (Test-Path $outLog) { Get-Content $outLog }
               if (Test-Path $errLog) { Get-Content $errLog }
               throw "Packaged PurrMo.exe --smoke-test timed out after 30s"
             }
+            if (Test-Path $outLog) { Get-Content $outLog }
             if (Test-Path $errLog) { Get-Content $errLog }
             if ($proc.ExitCode -ne 0) {
               throw "Packaged PurrMo.exe --smoke-test failed with exit code $($proc.ExitCode)"
@@ -149,6 +187,8 @@ jobs:
             $env:PATH = $savedPath
             if ($null -ne $savedPluginPath) { $env:QT_PLUGIN_PATH = $savedPluginPath }
             if ($null -ne $savedQmlPath) { $env:QML2_IMPORT_PATH = $savedQmlPath }
+            if ($null -ne $savedForceStderr) { $env:QT_FORCE_STDERR_LOGGING = $savedForceStderr } else { Remove-Item Env:QT_FORCE_STDERR_LOGGING -ErrorAction SilentlyContinue }
+            Remove-Item $smokeDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
       - name: Upload portable Windows build artifact

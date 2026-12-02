@@ -598,6 +598,11 @@ struct CpuRenderEngine::Impl {
     }
 
     Rgb3 sampleWarpedRgbAtOutputUv(float uOut, float vOut, float uT) const;
+    template <typename WriteChromaQuad>
+    void warpFrameToQuadOutput(
+        float t,
+        uint8_t *dstY, int dstYStride,
+        WriteChromaQuad &&writeChroma);
 
     void ingestYuv420PIntoSlot(
         int slot,
@@ -867,19 +872,19 @@ Rgb3 CpuRenderEngine::Impl::sampleWarpedRgbAtOutputUv(float uOut, float vOut, fl
         rgbPrev.b + (rgbCurr.b - rgbPrev.b) * uT};
 }
 
-bool CpuRenderEngine::warpFrameToHostNv12(
+template <typename WriteChromaQuad>
+void CpuRenderEngine::Impl::warpFrameToQuadOutput(
     float t,
     uint8_t *dstY, int dstYStride,
-    uint8_t *dstUV, int dstUVStride) {
-    if (!isInitialized()) return false;
-    const int tw = m_impl->targetW;
-    const int th = m_impl->targetH;
+    WriteChromaQuad &&writeChroma) {
+    const int tw = targetW;
+    const int th = targetH;
     const int tcw = std::max(1, tw / 2);
     const int tch = std::max(1, th / 2);
     const float invTW = 1.0f / static_cast<float>(tw);
     const float invTH = 1.0f / static_cast<float>(th);
 
-    m_impl->team.parallelFor(tch, [&](int cy0, int cy1) {
+    team.parallelFor(tch, [&](int cy0, int cy1) {
         for (int cy = cy0; cy < cy1; ++cy) {
             const int oy0 = cy * 2;
             const int oy1 = std::min(oy0 + 1, th - 1);
@@ -888,7 +893,6 @@ bool CpuRenderEngine::warpFrameToHostNv12(
 
             uint8_t *yRow0 = dstY + static_cast<size_t>(oy0) * dstYStride;
             uint8_t *yRow1 = dstY + static_cast<size_t>(oy1) * dstYStride;
-            uint8_t *uvRow = dstUV + static_cast<size_t>(cy) * dstUVStride;
 
             for (int cx = 0; cx < tcw; ++cx) {
                 const int ox0 = cx * 2;
@@ -896,27 +900,39 @@ bool CpuRenderEngine::warpFrameToHostNv12(
                 const float u0 = (static_cast<float>(ox0) + 0.5f) * invTW;
                 const float u1 = (static_cast<float>(ox1) + 0.5f) * invTW;
 
-                const Rgb3 rgb00 = m_impl->sampleWarpedRgbAtOutputUv(u0, v0, t);
-                const Rgb3 rgb10 = m_impl->sampleWarpedRgbAtOutputUv(u1, v0, t);
-                const Rgb3 rgb01 = m_impl->sampleWarpedRgbAtOutputUv(u0, v1, t);
-                const Rgb3 rgb11 = m_impl->sampleWarpedRgbAtOutputUv(u1, v1, t);
+                const Rgb3 rgb00 = sampleWarpedRgbAtOutputUv(u0, v0, t);
+                const Rgb3 rgb10 = sampleWarpedRgbAtOutputUv(u1, v0, t);
+                const Rgb3 rgb01 = sampleWarpedRgbAtOutputUv(u0, v1, t);
+                const Rgb3 rgb11 = sampleWarpedRgbAtOutputUv(u1, v1, t);
 
-                yRow0[ox0] = rgbToLimitedY(rgb00, m_impl->useBt709);
-                yRow0[ox1] = rgbToLimitedY(rgb10, m_impl->useBt709);
-                yRow1[ox0] = rgbToLimitedY(rgb01, m_impl->useBt709);
-                yRow1[ox1] = rgbToLimitedY(rgb11, m_impl->useBt709);
+                yRow0[ox0] = rgbToLimitedY(rgb00, useBt709);
+                yRow0[ox1] = rgbToLimitedY(rgb10, useBt709);
+                yRow1[ox0] = rgbToLimitedY(rgb01, useBt709);
+                yRow1[ox1] = rgbToLimitedY(rgb11, useBt709);
 
                 const Rgb3 avg{
                     0.25f * (rgb00.r + rgb10.r + rgb01.r + rgb11.r),
                     0.25f * (rgb00.g + rgb10.g + rgb01.g + rgb11.g),
                     0.25f * (rgb00.b + rgb10.b + rgb01.b + rgb11.b)};
                 uint8_t uVal = 128, vVal = 128;
-                rgbToLimitedUv(avg, m_impl->useBt709, uVal, vVal);
-                uvRow[cx * 2] = uVal;
-                uvRow[cx * 2 + 1] = vVal;
+                rgbToLimitedUv(avg, useBt709, uVal, vVal);
+                writeChroma(cx, cy, uVal, vVal);
             }
         }
     });
+}
+
+bool CpuRenderEngine::warpFrameToHostNv12(
+    float t,
+    uint8_t *dstY, int dstYStride,
+    uint8_t *dstUV, int dstUVStride) {
+    if (!isInitialized()) return false;
+    m_impl->warpFrameToQuadOutput(t, dstY, dstYStride,
+        [dstUV, dstUVStride](int cx, int cy, uint8_t uVal, uint8_t vVal) {
+            uint8_t *uvRow = dstUV + static_cast<size_t>(cy) * dstUVStride;
+            uvRow[cx * 2] = uVal;
+            uvRow[cx * 2 + 1] = vVal;
+        });
     return true;
 }
 
@@ -926,52 +942,11 @@ bool CpuRenderEngine::warpFrameToHostYuv420P(
     uint8_t *dstU, int dstUStride,
     uint8_t *dstV, int dstVStride) {
     if (!isInitialized()) return false;
-    const int tw = m_impl->targetW;
-    const int th = m_impl->targetH;
-    const int tcw = std::max(1, tw / 2);
-    const int tch = std::max(1, th / 2);
-    const float invTW = 1.0f / static_cast<float>(tw);
-    const float invTH = 1.0f / static_cast<float>(th);
-
-    m_impl->team.parallelFor(tch, [&](int cy0, int cy1) {
-        for (int cy = cy0; cy < cy1; ++cy) {
-            const int oy0 = cy * 2;
-            const int oy1 = std::min(oy0 + 1, th - 1);
-            const float v0 = (static_cast<float>(oy0) + 0.5f) * invTH;
-            const float v1 = (static_cast<float>(oy1) + 0.5f) * invTH;
-
-            uint8_t *yRow0 = dstY + static_cast<size_t>(oy0) * dstYStride;
-            uint8_t *yRow1 = dstY + static_cast<size_t>(oy1) * dstYStride;
-            uint8_t *uRow = dstU + static_cast<size_t>(cy) * dstUStride;
-            uint8_t *vRow = dstV + static_cast<size_t>(cy) * dstVStride;
-
-            for (int cx = 0; cx < tcw; ++cx) {
-                const int ox0 = cx * 2;
-                const int ox1 = std::min(ox0 + 1, tw - 1);
-                const float u0 = (static_cast<float>(ox0) + 0.5f) * invTW;
-                const float u1 = (static_cast<float>(ox1) + 0.5f) * invTW;
-
-                const Rgb3 rgb00 = m_impl->sampleWarpedRgbAtOutputUv(u0, v0, t);
-                const Rgb3 rgb10 = m_impl->sampleWarpedRgbAtOutputUv(u1, v0, t);
-                const Rgb3 rgb01 = m_impl->sampleWarpedRgbAtOutputUv(u0, v1, t);
-                const Rgb3 rgb11 = m_impl->sampleWarpedRgbAtOutputUv(u1, v1, t);
-
-                yRow0[ox0] = rgbToLimitedY(rgb00, m_impl->useBt709);
-                yRow0[ox1] = rgbToLimitedY(rgb10, m_impl->useBt709);
-                yRow1[ox0] = rgbToLimitedY(rgb01, m_impl->useBt709);
-                yRow1[ox1] = rgbToLimitedY(rgb11, m_impl->useBt709);
-
-                const Rgb3 avg{
-                    0.25f * (rgb00.r + rgb10.r + rgb01.r + rgb11.r),
-                    0.25f * (rgb00.g + rgb10.g + rgb01.g + rgb11.g),
-                    0.25f * (rgb00.b + rgb10.b + rgb01.b + rgb11.b)};
-                uint8_t uVal = 128, vVal = 128;
-                rgbToLimitedUv(avg, m_impl->useBt709, uVal, vVal);
-                uRow[cx] = uVal;
-                vRow[cx] = vVal;
-            }
-        }
-    });
+    m_impl->warpFrameToQuadOutput(t, dstY, dstYStride,
+        [dstU, dstUStride, dstV, dstVStride](int cx, int cy, uint8_t uVal, uint8_t vVal) {
+            dstU[static_cast<size_t>(cy) * dstUStride + cx] = uVal;
+            dstV[static_cast<size_t>(cy) * dstVStride + cx] = vVal;
+        });
     return true;
 }
 
