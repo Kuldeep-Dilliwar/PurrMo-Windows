@@ -1,0 +1,8 @@
+/build/
+/build-*/
+/dist/
+/out/
+/.vs/
+*.zip
+*.exe
+CMakeUserPresets.json

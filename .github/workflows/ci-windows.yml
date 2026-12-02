@@ -1,0 +1,156 @@
+name: Build & Test PurrMo Windows
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-build:
+    name: Windows x64 (MSVC + Qt 6 + FFmpeg)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Install Qt 6 (Desktop MSVC + Multimedia + ShaderTools + ImageFormats)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+          modules: 'qtmultimedia qtshadertools qtimageformats'
+          cache: true
+
+      - name: Cache FFmpeg shared x64 dev & runtime build
+        id: cache-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: C:\deps\ffmpeg
+          key: ffmpeg-master-win64-gpl-shared-v1
+
+      - name: Download & extract FFmpeg shared x64 build
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
+          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
+          $extract = "$env:RUNNER_TEMP\ffmpeg_extract"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $inner = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
+          New-Item -ItemType Directory -Force -Path "C:\deps\ffmpeg" | Out-Null
+          Copy-Item -Path "$($inner.FullName)\*" -Destination "C:\deps\ffmpeg" -Recurse -Force
+
+      - name: Add FFmpeg bin to PATH
+        run: |
+          "C:\deps\ffmpeg\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Cache vcpkg SQLite3 (x64-windows)
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-sqlite3-x64-windows-v1
+
+      - name: Install SQLite3 via vcpkg
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sqlite3:x64-windows
+
+      - name: Add vcpkg runtime bin to PATH
+        run: |
+          "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Configure CMake (Ninja + MSVC Release)
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DCMAKE_PREFIX_PATH="$env:Qt6_DIR" `
+            -DFFMPEG_ROOT="C:/deps/ffmpeg" `
+            -DPURRMO_ENABLE_CUDA=OFF `
+            -DPURRMO_BUILD_TESTS=ON
+
+      - name: Build purrmo & purrmo_tests
+        run: |
+          cmake --build build --parallel
+
+      - name: Run automated verification suite (purrmo_tests)
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:QT_FORCE_STDERR_LOGGING = "1"
+          & .\build\purrmo_tests.exe
+
+      - name: Bundle standalone portable Windows package (windeployqt + FFmpeg + SQLite3)
+        run: |
+          $pkgDir = "dist\PurrMo-Windows-x64"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item "build\purrmo.exe" "$pkgDir\PurrMo.exe" -Force
+          Copy-Item "LICENSE", "README.md" "$pkgDir\" -Force
+
+          & windeployqt --qmldir src/qml --release --no-translations "$pkgDir\PurrMo.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
+
+          Copy-Item "C:\deps\ffmpeg\bin\*.dll" "$pkgDir\" -Force
+          $sqliteDll = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\sqlite3.dll"
+          if (Test-Path $sqliteDll) {
+            Copy-Item $sqliteDll "$pkgDir\" -Force
+          }
+
+          if (-not (Test-Path "$pkgDir\imageformats\qwebp.dll")) {
+            throw "Expected imageformats\qwebp.dll missing from windeployqt output!"
+          }
+
+          New-Item -ItemType Directory -Force -Path "artifacts" | Out-Null
+          Compress-Archive -Path "$pkgDir\*" -DestinationPath "artifacts\PurrMo-Windows-x64.zip" -Force
+
+      - name: Smoke-test packaged PurrMo.exe (isolated PATH, loads QML + FFmpeg + SQLite + WebP)
+        run: |
+          $pkgDir = (Resolve-Path "dist\PurrMo-Windows-x64").Path
+          $savedPath = $env:PATH
+          $env:PATH = "$pkgDir;C:\Windows\System32;C:\Windows"
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\purrmo_smoke_local"
+          $env:APPDATA = "$env:RUNNER_TEMP\purrmo_smoke_roaming"
+          try {
+            $proc = Start-Process -FilePath "$pkgDir\PurrMo.exe" -ArgumentList "--smoke-test" -NoNewWindow -PassThru
+            if (-not $proc.WaitForExit(30000)) {
+              $proc.Kill()
+              throw "Packaged PurrMo.exe --smoke-test timed out after 30s"
+            }
+            if ($proc.ExitCode -ne 0) {
+              throw "Packaged PurrMo.exe --smoke-test failed with exit code $($proc.ExitCode)"
+            }
+          } finally {
+            $env:PATH = $savedPath
+          }
+
+      - name: Upload portable Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PurrMo-Windows-x64
+          path: artifacts/PurrMo-Windows-x64.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tags (v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/PurrMo-Windows-x64.zip
+          generate_release_notes: true
