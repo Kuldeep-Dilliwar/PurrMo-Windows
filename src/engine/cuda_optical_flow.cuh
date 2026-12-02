@@ -58,6 +58,7 @@ public:
     int baseFlowHeight() const override;
     QString lastError() const override;
     bool waitForExternalCudaStream(void *cuStreamOpaque) override;
+    void *cudaStreamOpaque() const override;
 
     bool uploadFirstFrameFromCudaNv12(
         const uint8_t *d_srcY, int srcYStride,
@@ -98,6 +99,12 @@ public:
         float t,
         uint8_t *d_dstY, int dstYStride,
         uint8_t *d_dstUV, int dstUVStride) override;
+
+    bool warpFrameToCudaNv12Async(
+        float t,
+        uint8_t *d_dstY, int dstYStride,
+        uint8_t *d_dstUV, int dstUVStride,
+        void *consumerCudaStreamOpaque) override;
 
     bool warpFrameToHostNv12(
         float t,

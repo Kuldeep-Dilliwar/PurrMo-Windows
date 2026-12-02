@@ -47,6 +47,7 @@ public:
     virtual QString lastError() const = 0;
 
     virtual bool waitForExternalCudaStream(void *) { return true; }
+    virtual void *cudaStreamOpaque() const { return nullptr; }
 
     virtual bool uploadFirstFrameFromCudaNv12(
         const uint8_t *, int,
@@ -92,6 +93,14 @@ public:
         uint8_t *, int,
         uint8_t *, int) {
         return false;
+    }
+
+    virtual bool warpFrameToCudaNv12Async(
+        float t,
+        uint8_t *d_dstY, int dstYStride,
+        uint8_t *d_dstUV, int dstUVStride,
+        void *) {
+        return warpFrameToCudaNv12(t, d_dstY, dstYStride, d_dstUV, dstUVStride);
     }
 
     virtual bool warpFrameToHostNv12(

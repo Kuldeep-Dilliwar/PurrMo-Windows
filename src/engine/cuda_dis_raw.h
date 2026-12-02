@@ -57,6 +57,7 @@ public:
     int baseFlowHeight() const;
     std::string lastError() const;
     bool waitForExternalCudaStream(void *cuStreamOpaque);
+    void *cudaStreamOpaque() const;
 
     bool uploadFirstFrameFromCudaNv12(
         const uint8_t *d_srcY, int srcYStride,
@@ -97,6 +98,12 @@ public:
         float t,
         uint8_t *d_dstY, int dstYStride,
         uint8_t *d_dstUV, int dstUVStride);
+
+    bool warpFrameToCudaNv12Async(
+        float t,
+        uint8_t *d_dstY, int dstYStride,
+        uint8_t *d_dstUV, int dstUVStride,
+        void *consumerCudaStreamOpaque);
 
     bool warpFrameToHostNv12(
         float t,

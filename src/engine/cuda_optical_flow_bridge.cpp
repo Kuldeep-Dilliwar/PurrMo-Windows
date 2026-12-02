@@ -85,6 +85,10 @@ bool CudaRenderEngine::waitForExternalCudaStream(void *cuStreamOpaque) {
     return (m_impl && m_impl->raw) && m_impl->raw->waitForExternalCudaStream(cuStreamOpaque);
 }
 
+void *CudaRenderEngine::cudaStreamOpaque() const {
+    return (m_impl && m_impl->raw) ? m_impl->raw->cudaStreamOpaque() : nullptr;
+}
+
 bool CudaRenderEngine::uploadFirstFrameFromCudaNv12(
     const uint8_t *d_srcY, int srcYStride,
     const uint8_t *d_srcUV, int srcUVStride,
@@ -144,6 +148,16 @@ bool CudaRenderEngine::warpFrameToCudaNv12(
     uint8_t *d_dstUV, int dstUVStride) {
     return (m_impl && m_impl->raw) &&
            m_impl->raw->warpFrameToCudaNv12(t, d_dstY, dstYStride, d_dstUV, dstUVStride);
+}
+
+bool CudaRenderEngine::warpFrameToCudaNv12Async(
+    float t,
+    uint8_t *d_dstY, int dstYStride,
+    uint8_t *d_dstUV, int dstUVStride,
+    void *consumerCudaStreamOpaque) {
+    return (m_impl && m_impl->raw) &&
+           m_impl->raw->warpFrameToCudaNv12Async(
+               t, d_dstY, dstYStride, d_dstUV, dstUVStride, consumerCudaStreamOpaque);
 }
 
 bool CudaRenderEngine::warpFrameToHostNv12(

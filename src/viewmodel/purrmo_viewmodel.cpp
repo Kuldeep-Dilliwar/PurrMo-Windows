@@ -9,6 +9,7 @@
 #include <QDateTime>
 #include <QFileInfo>
 #include <QMetaObject>
+#include <QPointer>
 #include <QThreadPool>
 #include <QUrl>
 #include <QWindow>
@@ -48,13 +49,16 @@ PurrMoViewModel::PurrMoViewModel(
     }
 
     // Probe GPU compute (CUDA / OpenGL / CPU) + video encoders (NVENC / VA-API / QSV / x264) off the UI thread
-    QThreadPool::globalInstance()->start([this]() {
+    QPointer<PurrMoViewModel> self(this);
+    QThreadPool::globalInstance()->start([self]() {
         DeviceHardwareProfile profile = DeviceHardwareInspector::inspect();
-        QMetaObject::invokeMethod(this, [this, profile]() {
-            m_hardwareProfile = profile;
-            m_hasHardwareProfile = true;
-            emit hardwareChanged();
-            emit uiStateChanged();
+        if (!self) return;
+        QMetaObject::invokeMethod(self.data(), [self, profile]() {
+            if (!self) return;
+            self->m_hardwareProfile = profile;
+            self->m_hasHardwareProfile = true;
+            emit self->hardwareChanged();
+            emit self->uiStateChanged();
         }, Qt::QueuedConnection);
     });
 }

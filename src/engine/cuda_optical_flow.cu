@@ -1029,7 +1029,9 @@ RawCudaRenderEngine::RawCudaRenderEngine(
     m_impl->params = params;
 
     if (cudaSetDevice(0) != cudaSuccess) return;
-    if (cudaStreamCreate(&m_impl->stream) != cudaSuccess) return;
+    if (cudaStreamCreateWithFlags(&m_impl->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        if (cudaStreamCreate(&m_impl->stream) != cudaSuccess) return;
+    }
     cudaEventCreateWithFlags(&m_impl->syncEvt, cudaEventDisableTiming);
 
     auto [bw, bh] = computeFlowBaseDimensionsRaw(workWidth, workHeight, params);
@@ -1104,6 +1106,10 @@ bool RawCudaRenderEngine::waitForExternalCudaStream(void *cuStreamOpaque) {
         return false;
     }
     return m_impl->checkCuda(cudaStreamWaitEvent(m_impl->stream, m_impl->syncEvt, 0), "cudaStreamWaitEvent(ext)");
+}
+
+void *RawCudaRenderEngine::cudaStreamOpaque() const {
+    return m_impl ? static_cast<void *>(m_impl->stream) : nullptr;
 }
 
 bool RawCudaRenderEngine::uploadFirstFrameFromCudaNv12(
@@ -1318,6 +1324,14 @@ bool RawCudaRenderEngine::warpFrameToCudaNv12(
     float t,
     uint8_t *d_dstY, int dstYStride,
     uint8_t *d_dstUV, int dstUVStride) {
+    return warpFrameToCudaNv12Async(t, d_dstY, dstYStride, d_dstUV, dstUVStride, nullptr);
+}
+
+bool RawCudaRenderEngine::warpFrameToCudaNv12Async(
+    float t,
+    uint8_t *d_dstY, int dstYStride,
+    uint8_t *d_dstUV, int dstUVStride,
+    void *consumerCudaStreamOpaque) {
     if (!isInitialized()) return false;
     const int ps = m_impl->prevSlot;
     const int cs = m_impl->currSlot;
@@ -1368,10 +1382,24 @@ bool RawCudaRenderEngine::warpFrameToCudaNv12(
             d_dstUV, dstUVStride);
     }
 
-    if (!m_impl->checkCuda(cudaStreamSynchronize(m_impl->stream), "warpFrameToCudaNv12")) {
+    if (!m_impl->checkCuda(cudaGetLastError(), "warpFrameToCudaNv12Kernel")) {
         return false;
     }
-    return m_impl->checkCuda(cudaGetLastError(), "warpFrameToCudaNv12Kernel");
+
+    if (consumerCudaStreamOpaque != nullptr) {
+        auto consumerStream = reinterpret_cast<cudaStream_t>(consumerCudaStreamOpaque);
+        if (consumerStream == m_impl->stream) {
+            return true;
+        }
+        if (m_impl->syncEvt &&
+            m_impl->checkCuda(cudaEventRecord(m_impl->syncEvt, m_impl->stream), "cudaEventRecord(warp)") &&
+            m_impl->checkCuda(cudaStreamWaitEvent(consumerStream, m_impl->syncEvt, 0), "cudaStreamWaitEvent(warp)")) {
+            return true;
+        }
+        return false;
+    }
+
+    return m_impl->checkCuda(cudaStreamSynchronize(m_impl->stream), "warpFrameToCudaNv12");
 }
 
 bool RawCudaRenderEngine::warpFrameToHostNv12(
@@ -1389,7 +1417,7 @@ bool RawCudaRenderEngine::warpFrameToHostNv12(
         CUDA_CHECK(cudaMalloc(&m_impl->d_outNv12UV, static_cast<size_t>(tcw * 2) * tch));
     }
 
-    if (!warpFrameToCudaNv12(t, m_impl->d_outNv12Y, tw, m_impl->d_outNv12UV, tcw * 2)) {
+    if (!warpFrameToCudaNv12Async(t, m_impl->d_outNv12Y, tw, m_impl->d_outNv12UV, tcw * 2, m_impl->stream)) {
         return false;
     }
 
@@ -1417,7 +1445,7 @@ bool RawCudaRenderEngine::warpFrameToHostYuv420P(
         CUDA_CHECK(cudaMalloc(&m_impl->d_outYuvV, static_cast<size_t>(tcw) * tch));
     }
 
-    if (!warpFrameToCudaNv12(t, m_impl->d_outNv12Y, tw, m_impl->d_outNv12UV, tcw * 2)) {
+    if (!warpFrameToCudaNv12Async(t, m_impl->d_outNv12Y, tw, m_impl->d_outNv12UV, tcw * 2, m_impl->stream)) {
         return false;
     }
 

@@ -1,6 +1,8 @@
 #include <QtTest>
 
 #include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QProcess>
@@ -9,6 +11,7 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -99,6 +102,15 @@ class PurrMoTests : public QObject {
     Q_OBJECT
 
 private slots:
+    void cleanupTestCase() {
+        QElapsedTimer drain;
+        drain.start();
+        while (QThreadPool::globalInstance()->activeThreadCount() > 0 && drain.elapsed() < 5000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        }
+        QThreadPool::globalInstance()->waitForDone(2000);
+    }
+
     // 1a. DenseOpticalFlowTest (NVIDIA CUDA GPU when built & present)
     void cudaDenseOpticalFlowRecoversGaussianBlobMotion() {
 #if PURRMO_HAS_CUDA
