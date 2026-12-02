@@ -563,8 +563,6 @@ struct CpuRenderEngine::Impl {
     std::vector<CpuLevelBuffers> levels;
     std::vector<float> flowXY;
 
-    bool diagOnMain = false;
-
     explicit Impl(int threads) : team(threads) {}
 
     void extractCurrBaseGrayAndOptionalFlow(int cs, bool computeFlow) {
@@ -599,96 +597,7 @@ struct CpuRenderEngine::Impl {
         }
     }
 
-    inline Rgb3 sampleWarpedRgbAtOutputUv(float uOut, float vOut, float uT) const {
-        float uSrc, vSrc;
-        mapOutputUvToSourceUv(uOut, vOut, rotNorm, uSrc, vSrc);
-
-        const float fxCoord = clampf(uSrc * static_cast<float>(baseW) - 0.5f, 0.0f, static_cast<float>(baseW - 1));
-        const float fyCoord = clampf(vSrc * static_cast<float>(baseH) - 0.5f, 0.0f, static_cast<float>(baseH - 1));
-        const int fx0 = static_cast<int>(fxCoord);
-        const int fy0 = static_cast<int>(fyCoord);
-        const int fx1 = std::min(fx0 + 1, baseW - 1);
-        const int fy1 = std::min(fy0 + 1, baseH - 1);
-        const float wx = fxCoord - static_cast<float>(fx0);
-        const float wy = fyCoord - static_cast<float>(fy0);
-
-        const size_t i00 = static_cast<size_t>(fy0 * baseW + fx0) * 2;
-        const size_t i10 = static_cast<size_t>(fy0 * baseW + fx1) * 2;
-        const size_t i01 = static_cast<size_t>(fy1 * baseW + fx0) * 2;
-        const size_t i11 = static_cast<size_t>(fy1 * baseW + fx1) * 2;
-
-        const float fdxTop = flowXY[i00] + wx * (flowXY[i10] - flowXY[i00]);
-        const float fdxBot = flowXY[i01] + wx * (flowXY[i11] - flowXY[i01]);
-        const float flowDx = fdxTop + wy * (fdxBot - fdxTop);
-
-        const float fdyTop = flowXY[i00 + 1] + wx * (flowXY[i10 + 1] - flowXY[i00 + 1]);
-        const float fdyBot = flowXY[i01 + 1] + wx * (flowXY[i11 + 1] - flowXY[i01 + 1]);
-        const float flowDy = fdyTop + wy * (fdyBot - fdyTop);
-
-        const float invW = 1.0f / static_cast<float>(workW);
-        const float invH = 1.0f / static_cast<float>(workH);
-        const float prevUCoord = clampf(uSrc - flowDx * uT * invW, 0.0f, 1.0f);
-        const float prevVCoord = clampf(vSrc - flowDy * uT * invH, 0.0f, 1.0f);
-        const float currUCoord = clampf(uSrc + flowDx * (1.0f - uT) * invW, 0.0f, 1.0f);
-        const float currVCoord = clampf(vSrc + flowDy * (1.0f - uT) * invH, 0.0f, 1.0f);
-
-        const int ps = prevSlot;
-        const int cs = currSlot;
-        const float py = sampleBilinearU8Norm(y[ps].data(), workW, workH, prevUCoord, prevVCoord);
-        const float pu = sampleBilinearU8Norm(u[ps].data(), chromaW, chromaH, prevUCoord, prevVCoord);
-        const float pv = sampleBilinearU8Norm(v[ps].data(), chromaW, chromaH, prevUCoord, prevVCoord);
-
-        const float cy = sampleBilinearU8Norm(y[cs].data(), workW, workH, currUCoord, currVCoord);
-        const float cu = sampleBilinearU8Norm(u[cs].data(), chromaW, chromaH, currUCoord, currVCoord);
-        const float cv = sampleBilinearU8Norm(v[cs].data(), chromaW, chromaH, currUCoord, currVCoord);
-
-        const Rgb3 rgbPrev = yuvToRgbBt(py, pu, pv, useBt709);
-        const Rgb3 rgbCurr = yuvToRgbBt(cy, cu, cv, useBt709);
-        return {
-            rgbPrev.r + (rgbCurr.r - rgbPrev.r) * uT,
-            rgbPrev.g + (rgbCurr.g - rgbPrev.g) * uT,
-            rgbPrev.b + (rgbCurr.b - rgbPrev.b) * uT};
-    }
-
-#if defined(_MSC_VER) && !defined(__clang__)
-    __declspec(noinline) Rgb3 callSampleWarpedNoInline(float uOut, float vOut, float uT) const {
-        float uSrc, vSrc;
-        mapOutputUvToSourceUv(uOut, vOut, rotNorm, uSrc, vSrc);
-        const float fxCoord = clampf(uSrc * static_cast<float>(baseW) - 0.5f, 0.0f, static_cast<float>(baseW - 1));
-        const float fyCoord = clampf(vSrc * static_cast<float>(baseH) - 0.5f, 0.0f, static_cast<float>(baseH - 1));
-        const int fx0 = static_cast<int>(fxCoord);
-        const int fy0 = static_cast<int>(fyCoord);
-        const int fx1 = std::min(fx0 + 1, baseW - 1);
-        const int fy1 = std::min(fy0 + 1, baseH - 1);
-        const float wx = fxCoord - static_cast<float>(fx0);
-        const float wy = fyCoord - static_cast<float>(fy0);
-        const size_t i00 = static_cast<size_t>(fy0 * baseW + fx0) * 2;
-        const size_t i10 = static_cast<size_t>(fy0 * baseW + fx1) * 2;
-        const size_t i01 = static_cast<size_t>(fy1 * baseW + fx0) * 2;
-        const size_t i11 = static_cast<size_t>(fy1 * baseW + fx1) * 2;
-        const float fdxTop = flowXY[i00] + wx * (flowXY[i10] - flowXY[i00]);
-        const float fdxBot = flowXY[i01] + wx * (flowXY[i11] - flowXY[i01]);
-        const float flowDx = fdxTop + wy * (fdxBot - fdxTop);
-        const float fdyTop = flowXY[i00 + 1] + wx * (flowXY[i10 + 1] - flowXY[i00 + 1]);
-        const float fdyBot = flowXY[i01 + 1] + wx * (flowXY[i11 + 1] - flowXY[i01 + 1]);
-        const float flowDy = fdyTop + wy * (fdyBot - fdyTop);
-        const float invW = 1.0f / static_cast<float>(workW);
-        const float invH = 1.0f / static_cast<float>(workH);
-        const float prevUCoord = clampf(uSrc - flowDx * uT * invW, 0.0f, 1.0f);
-        const float prevVCoord = clampf(vSrc - flowDy * uT * invH, 0.0f, 1.0f);
-        const float py = sampleBilinearU8Norm(y[prevSlot].data(), workW, workH, prevUCoord, prevVCoord);
-        const float pu = sampleBilinearU8Norm(u[prevSlot].data(), chromaW, chromaH, prevUCoord, prevVCoord);
-        const float pv = sampleBilinearU8Norm(v[prevSlot].data(), chromaW, chromaH, prevUCoord, prevVCoord);
-        const Rgb3 rgbRef = yuvToRgbBt(py, pu, pv, useBt709);
-        const Rgb3 r = sampleWarpedRgbAtOutputUv(uOut, vOut, uT);
-        qWarning("[CPU_NOINL_TRACE] uOut=%.4f vOut=%.4f uSrc=%.4f vSrc=%.4f rot=%d wh=%dx%d base=%dx%d ps=%d flow=(%.3f,%.3f) prevUV=(%.4f,%.4f) yuv=(%.3f,%.3f,%.3f) ref=(%.3f,%.3f,%.3f)->%u r=(%.3f,%.3f,%.3f)->%u",
-                 uOut, vOut, uSrc, vSrc, rotNorm, workW, workH, baseW, baseH, prevSlot,
-                 flowDx, flowDy, prevUCoord, prevVCoord, py, pu, pv,
-                 rgbRef.r, rgbRef.g, rgbRef.b, rgbToLimitedY(rgbRef, useBt709),
-                 r.r, r.g, r.b, rgbToLimitedY(r, useBt709));
-        return r;
-    }
-#endif
+    Rgb3 sampleWarpedRgbAtOutputUv(float uOut, float vOut, float uT) const;
 
     void ingestYuv420PIntoSlot(
         int slot,
@@ -782,11 +691,7 @@ CpuRenderEngine::CpuRenderEngine(
     int rotationDegrees,
     bool useBt709,
     SmoothnessPreset preset)
-    : m_impl(std::make_unique<Impl>(
-          qEnvironmentVariableIsSet("PURRMO_CPU_SINGLE_THREAD")
-              ? 1
-              : std::max(1u, std::thread::hardware_concurrency()))) {
-    m_impl->diagOnMain = qEnvironmentVariableIsSet("PURRMO_DIAG_CPU");
+    : m_impl(std::make_unique<Impl>(std::max(1u, std::thread::hardware_concurrency()))) {
     m_impl->workW = workWidth;
     m_impl->workH = workHeight;
     m_impl->chromaW = std::max(1, workWidth / 2);
@@ -848,13 +753,6 @@ bool CpuRenderEngine::uploadFirstFrameFromHostYuv420P(
     m_impl->prevSlot = 0;
     m_impl->currSlot = 0;
     m_impl->ingestYuv420PIntoSlot(0, yPtr, yStride, uPtr, uStride, vPtr, vStride, srcW, srcH);
-    if (m_impl->diagOnMain && srcW == 480 && srcH == 640) {
-        qWarning("[CPU_INGEST0] threads=%d src=%dx%d ls=(%d,%d,%d) ySlot=(%u,%u,%u) uSlot=(%u,%u,%u) vSlot=(%u,%u,%u)",
-                 m_impl->team.threadCount(), srcW, srcH, yStride, uStride, vStride,
-                 m_impl->y[0][10 * 480 + 100], m_impl->y[0][320 * 480 + 100], m_impl->y[0][600 * 480 + 100],
-                 m_impl->u[0][5 * 240 + 50], m_impl->u[0][160 * 240 + 50], m_impl->u[0][300 * 240 + 50],
-                 m_impl->v[0][5 * 240 + 50], m_impl->v[0][160 * 240 + 50], m_impl->v[0][300 * 240 + 50]);
-    }
     m_impl->extractCurrBaseGrayAndOptionalFlow(0, false);
     return true;
 }
@@ -912,6 +810,63 @@ bool CpuRenderEngine::advanceAndUploadFromHostNv12(
     return true;
 }
 
+// Visual Studio 2026 (MSVC 19.52) /O2 miscompiles sampleWarpedRgbAtOutputUv when
+// inlined across 2x2 quad warps, producing corrupted UV coordinates and access violations.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", off)
+#endif
+
+Rgb3 CpuRenderEngine::Impl::sampleWarpedRgbAtOutputUv(float uOut, float vOut, float uT) const {
+    float uSrc, vSrc;
+    mapOutputUvToSourceUv(uOut, vOut, rotNorm, uSrc, vSrc);
+
+    const float fxCoord = clampf(uSrc * static_cast<float>(baseW) - 0.5f, 0.0f, static_cast<float>(baseW - 1));
+    const float fyCoord = clampf(vSrc * static_cast<float>(baseH) - 0.5f, 0.0f, static_cast<float>(baseH - 1));
+    const int fx0 = static_cast<int>(fxCoord);
+    const int fy0 = static_cast<int>(fyCoord);
+    const int fx1 = std::min(fx0 + 1, baseW - 1);
+    const int fy1 = std::min(fy0 + 1, baseH - 1);
+    const float wx = fxCoord - static_cast<float>(fx0);
+    const float wy = fyCoord - static_cast<float>(fy0);
+
+    const size_t i00 = static_cast<size_t>(fy0 * baseW + fx0) * 2;
+    const size_t i10 = static_cast<size_t>(fy0 * baseW + fx1) * 2;
+    const size_t i01 = static_cast<size_t>(fy1 * baseW + fx0) * 2;
+    const size_t i11 = static_cast<size_t>(fy1 * baseW + fx1) * 2;
+
+    const float fdxTop = flowXY[i00] + wx * (flowXY[i10] - flowXY[i00]);
+    const float fdxBot = flowXY[i01] + wx * (flowXY[i11] - flowXY[i01]);
+    const float flowDx = fdxTop + wy * (fdxBot - fdxTop);
+
+    const float fdyTop = flowXY[i00 + 1] + wx * (flowXY[i10 + 1] - flowXY[i00 + 1]);
+    const float fdyBot = flowXY[i01 + 1] + wx * (flowXY[i11 + 1] - flowXY[i01 + 1]);
+    const float flowDy = fdyTop + wy * (fdyBot - fdyTop);
+
+    const float invW = 1.0f / static_cast<float>(workW);
+    const float invH = 1.0f / static_cast<float>(workH);
+    const float prevUCoord = clampf(uSrc - flowDx * uT * invW, 0.0f, 1.0f);
+    const float prevVCoord = clampf(vSrc - flowDy * uT * invH, 0.0f, 1.0f);
+    const float currUCoord = clampf(uSrc + flowDx * (1.0f - uT) * invW, 0.0f, 1.0f);
+    const float currVCoord = clampf(vSrc + flowDy * (1.0f - uT) * invH, 0.0f, 1.0f);
+
+    const int ps = prevSlot;
+    const int cs = currSlot;
+    const float py = sampleBilinearU8Norm(y[ps].data(), workW, workH, prevUCoord, prevVCoord);
+    const float pu = sampleBilinearU8Norm(u[ps].data(), chromaW, chromaH, prevUCoord, prevVCoord);
+    const float pv = sampleBilinearU8Norm(v[ps].data(), chromaW, chromaH, prevUCoord, prevVCoord);
+
+    const float cy = sampleBilinearU8Norm(y[cs].data(), workW, workH, currUCoord, currVCoord);
+    const float cu = sampleBilinearU8Norm(u[cs].data(), chromaW, chromaH, currUCoord, currVCoord);
+    const float cv = sampleBilinearU8Norm(v[cs].data(), chromaW, chromaH, currUCoord, currVCoord);
+
+    const Rgb3 rgbPrev = yuvToRgbBt(py, pu, pv, useBt709);
+    const Rgb3 rgbCurr = yuvToRgbBt(cy, cu, cv, useBt709);
+    return {
+        rgbPrev.r + (rgbCurr.r - rgbPrev.r) * uT,
+        rgbPrev.g + (rgbCurr.g - rgbPrev.g) * uT,
+        rgbPrev.b + (rgbCurr.b - rgbPrev.b) * uT};
+}
+
 bool CpuRenderEngine::warpFrameToHostNv12(
     float t,
     uint8_t *dstY, int dstYStride,
@@ -965,27 +920,6 @@ bool CpuRenderEngine::warpFrameToHostNv12(
     return true;
 }
 
-#if defined(_MSC_VER) && !defined(__clang__)
-static __declspec(noinline) uint8_t sampleWarpedYNoInline(
-    const uint8_t *yP, const uint8_t *uP, const uint8_t *vP,
-    int w, int h, int cw, int ch, bool bt709, float u, float v) {
-    const float py = sampleBilinearU8Norm(yP, w, h, u, v);
-    const float pu = sampleBilinearU8Norm(uP, cw, ch, u, v);
-    const float pv = sampleBilinearU8Norm(vP, cw, ch, u, v);
-    return rgbToLimitedY(yuvToRgbBt(py, pu, pv, bt709), bt709);
-}
-#pragma optimize("", off)
-static __declspec(noinline) uint8_t sampleWarpedYNoOpt(
-    const uint8_t *yP, const uint8_t *uP, const uint8_t *vP,
-    int w, int h, int cw, int ch, bool bt709, float u, float v) {
-    const float py = sampleBilinearU8Norm(yP, w, h, u, v);
-    const float pu = sampleBilinearU8Norm(uP, cw, ch, u, v);
-    const float pv = sampleBilinearU8Norm(vP, cw, ch, u, v);
-    return rgbToLimitedY(yuvToRgbBt(py, pu, pv, bt709), bt709);
-}
-#pragma optimize("", on)
-#endif
-
 bool CpuRenderEngine::warpFrameToHostYuv420P(
     float t,
     uint8_t *dstY, int dstYStride,
@@ -1038,37 +972,11 @@ bool CpuRenderEngine::warpFrameToHostYuv420P(
             }
         }
     });
-    if (m_impl->diagOnMain && tw == 480 && th == 640) {
-        const Rgb3 ref10 = m_impl->sampleWarpedRgbAtOutputUv(100.5f * invTW, 10.5f * invTH, t);
-        const Rgb3 ref600 = m_impl->sampleWarpedRgbAtOutputUv(100.5f * invTW, 600.5f * invTH, t);
-        const float testU = 100.5f * invTW;
-        const float testV = 600.5f * invTH;
-        const float pyManual = sampleBilinearU8Norm(m_impl->y[m_impl->prevSlot].data(), m_impl->workW, m_impl->workH, testU, testV);
-        const float puManual = sampleBilinearU8Norm(m_impl->u[m_impl->prevSlot].data(), m_impl->chromaW, m_impl->chromaH, testU, testV);
-        const float pvManual = sampleBilinearU8Norm(m_impl->v[m_impl->prevSlot].data(), m_impl->chromaW, m_impl->chromaH, testU, testV);
-        const Rgb3 rgbManual = yuvToRgbBt(pyManual, puManual, pvManual, m_impl->useBt709);
-#if defined(_MSC_VER) && !defined(__clang__)
-        const uint8_t noInl600 = sampleWarpedYNoInline(
-            m_impl->y[m_impl->prevSlot].data(), m_impl->u[m_impl->prevSlot].data(), m_impl->v[m_impl->prevSlot].data(),
-            m_impl->workW, m_impl->workH, m_impl->chromaW, m_impl->chromaH, m_impl->useBt709, testU, testV);
-        const uint8_t noOpt600 = sampleWarpedYNoOpt(
-            m_impl->y[m_impl->prevSlot].data(), m_impl->u[m_impl->prevSlot].data(), m_impl->v[m_impl->prevSlot].data(),
-            m_impl->workW, m_impl->workH, m_impl->chromaW, m_impl->chromaH, m_impl->useBt709, testU, testV);
-        const Rgb3 viaNoInlRgb = m_impl->callSampleWarpedNoInline(testU, testV, t);
-        const uint8_t noInlMethod = rgbToLimitedY(viaNoInlRgb, m_impl->useBt709);
-#else
-        const uint8_t noInl600 = 0, noOpt600 = 0, noInlMethod = 0;
-#endif
-        qWarning("[CPU_MAIN_CHECK] threads=%d dstLS=(%d,%d,%d) refY10=%u refY600=%u manual=%u noInl=%u noOpt=%u noInlMeth=%u dstY=(%u,%u,%u) r0=(%u,%u,%u)",
-                 m_impl->team.threadCount(), dstYStride, dstUStride, dstVStride,
-                 rgbToLimitedY(ref10, m_impl->useBt709), rgbToLimitedY(ref600, m_impl->useBt709),
-                 rgbToLimitedY(rgbManual, m_impl->useBt709), noInl600, noOpt600, noInlMethod,
-                 dstY[10 * static_cast<size_t>(dstYStride) + 100],
-                 dstY[320 * static_cast<size_t>(dstYStride) + 100],
-                 dstY[600 * static_cast<size_t>(dstYStride) + 100],
-                 dstY[0], dstY[100], dstY[470]);
-    }
     return true;
 }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma optimize("", on)
+#endif
 
 } // namespace purrmo

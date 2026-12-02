@@ -1581,25 +1581,16 @@ RenderResult SlowMoVideoProcessor::processVideo(
                 frameFailureDetail = QStringLiteral("Failed to allocate YUV420P encode frame (%1): %2").arg(bufRc).arg(avErrString(bufRc));
                 return false;
             }
-        if (!warpEngine->warpFrameToHostYuv420P(
-                t,
-                encFrame->data[0], encFrame->linesize[0],
-                encFrame->data[1], encFrame->linesize[1],
-                encFrame->data[2], encFrame->linesize[2])) {
-            frameFailureDetail = warpEngine->lastError().isEmpty()
-                                     ? QStringLiteral("Frame warp to host YUV420P failed.")
-                                     : warpEngine->lastError();
-            return false;
-        }
-        if (qEnvironmentVariableIsSet("PURRMO_DIAG_FRAMES") && outputFrameCount < 3) {
-            qWarning("[PROC_ENC] outF=%d t=%.4f work=%dx%d tgt=%dx%d rot=%d ls=(%d,%d,%d) r10=%u r320=%u r600=%u u0=%u",
-                     outputFrameCount, t, workWidth, workHeight, targetWidth, targetHeight, rotation,
-                     encFrame->linesize[0], encFrame->linesize[1], encFrame->linesize[2],
-                     encFrame->data[0][std::min(10, targetHeight - 1) * encFrame->linesize[0] + std::min(100, targetWidth - 1)],
-                     encFrame->data[0][std::min(320, targetHeight - 1) * encFrame->linesize[0] + std::min(100, targetWidth - 1)],
-                     encFrame->data[0][std::min(600, targetHeight - 1) * encFrame->linesize[0] + std::min(100, targetWidth - 1)],
-                     encFrame->data[1][0]);
-        }
+            if (!warpEngine->warpFrameToHostYuv420P(
+                    t,
+                    encFrame->data[0], encFrame->linesize[0],
+                    encFrame->data[1], encFrame->linesize[1],
+                    encFrame->data[2], encFrame->linesize[2])) {
+                frameFailureDetail = warpEngine->lastError().isEmpty()
+                                         ? QStringLiteral("Frame warp to host YUV420P failed.")
+                                         : warpEngine->lastError();
+                return false;
+            }
         }
 
         qint64 encPts = av_rescale_q(presentationTimeUs, AVRational{1, AV_TIME_BASE}, encCtx->time_base);
@@ -1649,15 +1640,6 @@ RenderResult SlowMoVideoProcessor::processVideo(
 #endif
 
         if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
-            if (qEnvironmentVariableIsSet("PURRMO_DIAG_FRAMES") && sourceFramesProcessed < 3) {
-                qWarning("[PROC_DEC] isFirst=%d computeFlow=%d fmt=%d %dx%d ls=(%d,%d,%d) r10=%u r320=%u r600=%u u0=%u",
-                         isFirst ? 1 : 0, computeFlow ? 1 : 0, f->format, f->width, f->height,
-                         f->linesize[0], f->linesize[1], f->linesize[2],
-                         f->data[0][std::min(10, f->height - 1) * f->linesize[0] + std::min(100, f->width - 1)],
-                         f->data[0][std::min(320, f->height - 1) * f->linesize[0] + std::min(100, f->width - 1)],
-                         f->data[0][std::min(600, f->height - 1) * f->linesize[0] + std::min(100, f->width - 1)],
-                         f->data[1][0]);
-            }
             const bool ok = isFirst
                                 ? warpEngine->uploadFirstFrameFromHostYuv420P(
                                       f->data[0], f->linesize[0], f->data[1], f->linesize[1], f->data[2], f->linesize[2],

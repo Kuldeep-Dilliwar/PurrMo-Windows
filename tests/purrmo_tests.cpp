@@ -34,7 +34,6 @@
 #include "viewmodel/purrmo_viewmodel.h"
 
 extern "C" {
-#include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 }
 
@@ -61,106 +60,6 @@ struct ScopedEnvVar {
         }
     }
 };
-
-void dumpVideoStats(const char *tag, const QString &path) {
-    AVFormatContext *f = nullptr;
-    if (avformat_open_input(&f, path.toUtf8().constData(), nullptr, nullptr) < 0) return;
-    avformat_find_stream_info(f, nullptr);
-    const int vi = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    if (vi >= 0) {
-        const AVCodec *dc = avcodec_find_decoder(f->streams[vi]->codecpar->codec_id);
-        AVCodecContext *dctx = avcodec_alloc_context3(dc);
-        avcodec_parameters_to_context(dctx, f->streams[vi]->codecpar);
-        avcodec_open2(dctx, dc, nullptr);
-        AVPacket *p = av_packet_alloc();
-        AVFrame *fr = av_frame_alloc();
-        int nFr = 0;
-        while (av_read_frame(f, p) >= 0) {
-            if (p->stream_index == vi && avcodec_send_packet(dctx, p) >= 0) {
-                while (avcodec_receive_frame(dctx, fr) >= 0) {
-                    if (nFr < 3 || nFr == 30) {
-                        uint64_t ySum = 0, uSum = 0;
-                        uint8_t yMin = 255, yMax = 0, uMin = 255, uMax = 0;
-                        for (int r = 0; r < fr->height; ++r) {
-                            const uint8_t *yr = fr->data[0] + r * fr->linesize[0];
-                            for (int c = 0; c < fr->width; ++c) {
-                                ySum += yr[c];
-                                yMin = std::min(yMin, yr[c]);
-                                yMax = std::max(yMax, yr[c]);
-                            }
-                        }
-                        for (int r = 0; r < fr->height / 2; ++r) {
-                            const uint8_t *ur = fr->data[1] + r * fr->linesize[1];
-                            for (int c = 0; c < fr->width / 2; ++c) {
-                                uSum += ur[c];
-                                uMin = std::min(uMin, ur[c]);
-                                uMax = std::max(uMax, ur[c]);
-                            }
-                        }
-                        qWarning("[%s] f%d fmt=%d %dx%d Y=(%u..%u s=%llu) row10=%u row320=%u row600=%u U=(%u..%u s=%llu)",
-                                 tag, nFr, fr->format, fr->width, fr->height,
-                                 yMin, yMax, static_cast<unsigned long long>(ySum),
-                                 fr->data[0][std::min(10, fr->height - 1) * fr->linesize[0] + std::min(100, fr->width - 1)],
-                                 fr->data[0][std::min(320, fr->height - 1) * fr->linesize[0] + std::min(100, fr->width - 1)],
-                                 fr->data[0][std::min(600, fr->height - 1) * fr->linesize[0] + std::min(100, fr->width - 1)],
-                                 uMin, uMax, static_cast<unsigned long long>(uSum));
-                    }
-                    nFr++;
-                }
-            }
-            av_packet_unref(p);
-        }
-        qWarning("[%s] total=%d", tag, nFr);
-        av_frame_free(&fr);
-        av_packet_free(&p);
-        avcodec_free_context(&dctx);
-    }
-    avformat_close_input(&f);
-}
-
-void dumpSmallRenderDiagnostics(const char *outTag, const QString &samplePath, const QString &outMp4) {
-    dumpVideoStats("INPUT_SAMPLE", samplePath);
-    dumpVideoStats(outTag, outMp4);
-
-    ScopedEnvVar diagCpu("PURRMO_DIAG_CPU", "1");
-    std::vector<uint8_t> sy(512 * 640, 0), su(256 * 320, 0), sv(256 * 320, 0);
-    for (int r = 0; r < 640; ++r) {
-        const uint8_t yv = static_cast<uint8_t>(20 + (r * 200) / 640);
-        std::fill_n(&sy[r * 512], 480, yv);
-    }
-    for (int r = 0; r < 320; ++r) {
-        for (int c = 0; c < 240; ++c) {
-            su[r * 256 + c] = static_cast<uint8_t>(60 + (c * 120) / 240);
-            sv[r * 256 + c] = static_cast<uint8_t>(200 - (r * 100) / 320);
-        }
-    }
-    {
-        CpuRenderEngine directCpu(480, 640, 480, 640, 0, true, SmoothnessPreset::Fast);
-        std::vector<uint8_t> dy(480 * 640, 0), du(240 * 320, 0), dv(240 * 320, 0);
-        directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 512, su.data(), 256, sv.data(), 256, 480, 640);
-        directCpu.warpFrameToHostYuv420P(0.0f, dy.data(), 480, du.data(), 240, dv.data(), 240);
-        auto [mn, mx] = std::minmax_element(dy.begin(), dy.end());
-        qWarning("[%s_DIRECT_FIRST] range=(%u..%u) r0=(%u,%u,%u) r10=(%u,%u,%u) r320=(%u,%u,%u) r600=(%u,%u,%u)",
-                 outTag, *mn, *mx,
-                 dy[0], dy[100], dy[470],
-                 dy[10 * 480 + 100], du[5 * 240 + 50], dv[5 * 240 + 50],
-                 dy[320 * 480 + 100], du[160 * 240 + 50], dv[160 * 240 + 50],
-                 dy[600 * 480 + 100], du[300 * 240 + 50], dv[300 * 240 + 50]);
-    }
-    {
-        ScopedEnvVar singleThread("PURRMO_CPU_SINGLE_THREAD", "1");
-        CpuRenderEngine directCpu1T(480, 640, 480, 640, 0, true, SmoothnessPreset::Fast);
-        std::vector<uint8_t> dy(480 * 640, 0), du(240 * 320, 0), dv(240 * 320, 0);
-        directCpu1T.uploadFirstFrameFromHostYuv420P(sy.data(), 512, su.data(), 256, sv.data(), 256, 480, 640);
-        directCpu1T.warpFrameToHostYuv420P(0.0f, dy.data(), 480, du.data(), 240, dv.data(), 240);
-        auto [mn, mx] = std::minmax_element(dy.begin(), dy.end());
-        qWarning("[%s_DIRECT_1T] range=(%u..%u) r10=(%u,%u,%u) r320=(%u,%u,%u) r600=(%u,%u,%u)",
-                 outTag, *mn, *mx,
-                 dy[10 * 480 + 100], du[5 * 240 + 50], dv[5 * 240 + 50],
-                 dy[320 * 480 + 100], du[160 * 240 + 50], dv[160 * 240 + 50],
-                 dy[600 * 480 + 100], du[300 * 240 + 50], dv[300 * 240 + 50]);
-    }
-}
 
 void buildSyntheticMotionBlobs(int w, int h, float shiftX, float shiftY, std::vector<float> &prev, std::vector<float> &curr) {
     prev.resize(static_cast<size_t>(w) * h);
@@ -237,6 +136,48 @@ private slots:
         const FlowField flow = computeOpticalFlowCpu(
             prev.data(), curr.data(), 96, 96, SmoothnessPreset::Balanced);
         verifyFlowCenter(flow);
+    }
+
+    void cpuRenderEnginePreservesGradientAndChroma() {
+        constexpr int kW = 480;
+        constexpr int kH = 640;
+        constexpr int kYStride = 512;
+        constexpr int kUVStride = 256;
+
+        std::vector<uint8_t> sy(kYStride * kH, 0), su(kUVStride * (kH / 2), 0), sv(kUVStride * (kH / 2), 0);
+        for (int r = 0; r < kH; ++r) {
+            std::fill_n(&sy[r * kYStride], kW, static_cast<uint8_t>(20 + (r * 200) / kH));
+        }
+        for (int r = 0; r < kH / 2; ++r) {
+            for (int c = 0; c < kW / 2; ++c) {
+                su[r * kUVStride + c] = static_cast<uint8_t>(80 + (c * 96) / (kW / 2));
+                sv[r * kUVStride + c] = static_cast<uint8_t>(176 - (r * 80) / (kH / 2));
+            }
+        }
+
+        CpuRenderEngine engine(kW, kH, kW, kH, 0, true, SmoothnessPreset::Fast);
+        QVERIFY(engine.isInitialized());
+        QVERIFY(engine.uploadFirstFrameFromHostYuv420P(sy.data(), kYStride, su.data(), kUVStride, sv.data(), kUVStride, kW, kH));
+
+        std::vector<uint8_t> dy(kW * kH, 0), du((kW / 2) * (kH / 2), 0), dv((kW / 2) * (kH / 2), 0);
+        QVERIFY(engine.warpFrameToHostYuv420P(0.0f, dy.data(), kW, du.data(), kW / 2, dv.data(), kW / 2));
+
+        // Vertical luminance gradient & horizontal/vertical chroma gradients must survive warp intact
+        const uint8_t yTop = dy[20 * kW + 240];
+        const uint8_t yMid = dy[320 * kW + 240];
+        const uint8_t yBot = dy[600 * kW + 240];
+        QVERIFY2(yTop < 45 && yMid >= 110 && yMid <= 135 && yBot >= 195,
+                 qPrintable(QString("Luma gradient corrupted: top=%1 mid=%2 bot=%3").arg(yTop).arg(yMid).arg(yBot)));
+
+        const uint8_t uLeft = du[160 * (kW / 2) + 20];
+        const uint8_t uRight = du[160 * (kW / 2) + 220];
+        QVERIFY2(uRight > uLeft + 40,
+                 qPrintable(QString("Chroma U gradient collapsed: left=%1 right=%2").arg(uLeft).arg(uRight)));
+
+        QVERIFY(engine.advanceAndUploadFromHostYuv420P(sy.data(), kYStride, su.data(), kUVStride, sv.data(), kUVStride, kW, kH, true));
+        std::vector<uint8_t> nvY(kW * kH, 0), nvUV(kW * (kH / 2), 0);
+        QVERIFY(engine.warpFrameToHostNv12(0.5f, nvY.data(), kW, nvUV.data(), kW));
+        QVERIFY(nvY[600 * kW + 240] > nvY[20 * kW + 240] + 150);
     }
 
     // 2. OutputResolutionHelperTest
@@ -416,9 +357,6 @@ private slots:
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
-        if (outFi.size() <= 150'000) {
-            dumpSmallRenderDiagnostics("OUTPUT_SAMPLE_CAT", samplePath, outMp4);
-        }
         QVERIFY2(outFi.size() > 150'000,
                  qPrintable(QString("Expected outMp4 > 150KB, got %1 bytes (frames=%2, fps=%3)")
                                 .arg(outFi.size())
@@ -513,9 +451,6 @@ private slots:
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
-        if (outFi.size() <= 150'000) {
-            dumpSmallRenderDiagnostics("OUTPUT_CPU_X264", samplePath, outMp4);
-        }
         QVERIFY2(outFi.size() > 150'000,
                  qPrintable(QString("Expected outMp4 > 150KB, got %1 bytes (frames=%2, fps=%3)")
                                 .arg(outFi.size())
@@ -539,7 +474,6 @@ private slots:
 
         ScopedEnvVar forceBackend("PURRMO_FORCE_BACKEND", "cpu");
         ScopedEnvVar forceEncoder("PURRMO_FORCE_ENCODER", "x264");
-        ScopedEnvVar diagFrames("PURRMO_DIAG_FRAMES", "1");
 
         ProcessVideoRequest req;
         req.inputPath = samplePath;
@@ -568,9 +502,6 @@ private slots:
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
         QVERIFY(QFileInfo::exists(outMp4));
         const QFileInfo outFi(outMp4);
-        if (outFi.size() <= 150'000) {
-            dumpSmallRenderDiagnostics("OUTPUT_CPU_X264", samplePath, outMp4);
-        }
         QVERIFY2(outFi.size() > 150'000,
                  qPrintable(QString("Expected outMp4 > 150KB, got %1 bytes (frames=%2, fps=%3)")
                                 .arg(outFi.size())
@@ -711,6 +642,8 @@ private slots:
         QCOMPARE(static_cast<int>(clips.size()), 2);
         QVERIFY(QFileInfo::exists(clips[0].filePath));
         QVERIFY(QFileInfo::exists(clips[1].filePath));
+        QVERIFY(QFileInfo(clips[0].filePath).size() > 150'000);
+        QVERIFY(QFileInfo(clips[1].filePath).size() > 150'000);
 
         // Cleanup rendered files created in user data dir during test
         for (const auto &c : clips) {
@@ -1036,6 +969,7 @@ private slots:
         QString err;
         const RenderResult res = SlowMoVideoProcessor::processVideo(req, cancelled, nullptr, &err);
         QVERIFY2(!res.outputFilePath.isEmpty(), qPrintable(err));
+        QVERIFY(QFileInfo(res.outputFilePath).size() > 150'000);
         QCOMPARE(res.fps, 144);
         QCOMPARE(res.requestedFps, 144);
 
