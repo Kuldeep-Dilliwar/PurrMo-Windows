@@ -140,8 +140,9 @@ void dumpSmallRenderDiagnostics(const char *outTag, const QString &samplePath, c
         directCpu.uploadFirstFrameFromHostYuv420P(sy.data(), 512, su.data(), 256, sv.data(), 256, 480, 640);
         directCpu.warpFrameToHostYuv420P(0.0f, dy.data(), 480, du.data(), 240, dv.data(), 240);
         auto [mn, mx] = std::minmax_element(dy.begin(), dy.end());
-        qWarning("[%s_DIRECT_FIRST] range=(%u..%u) r10=(%u,%u,%u) r320=(%u,%u,%u) r600=(%u,%u,%u)",
+        qWarning("[%s_DIRECT_FIRST] range=(%u..%u) r0=(%u,%u,%u) r10=(%u,%u,%u) r320=(%u,%u,%u) r600=(%u,%u,%u)",
                  outTag, *mn, *mx,
+                 dy[0], dy[100], dy[470],
                  dy[10 * 480 + 100], du[5 * 240 + 50], dv[5 * 240 + 50],
                  dy[320 * 480 + 100], du[160 * 240 + 50], dv[160 * 240 + 50],
                  dy[600 * 480 + 100], du[300 * 240 + 50], dv[300 * 240 + 50]);
